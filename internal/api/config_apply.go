@@ -86,15 +86,16 @@ func applyConfigFromClient(db *gorm.DB, client *thothos.Client) ApplyResult {
 		res.Warnings = append(res.Warnings, tmplWarns...)
 	}
 
+	// Before the intervals: a shorter one polls at once, and that poll needs the threshold.
+	lossThreshold, lossWarns := applyLossThreshold(client)
+	res.ICMPLossThreshold = lossThreshold
+	res.Warnings = append(res.Warnings, lossWarns...)
+
 	icmpSecs, snmpSecs, pingSecs, intervalWarns := applyPollingIntervals(client)
 	res.ICMPIntervalSeconds = icmpSecs
 	res.SNMPIntervalSeconds = snmpSecs
 	res.PingTimeoutSeconds = pingSecs
 	res.Warnings = append(res.Warnings, intervalWarns...)
-
-	lossThreshold, lossWarns := applyLossThreshold(client)
-	res.ICMPLossThreshold = lossThreshold
-	res.Warnings = append(res.Warnings, lossWarns...)
 
 	// IPAM: fetched but served live; no local IPAM model in this stage.
 	if ipam, err := client.GetIPAMConfig(); err != nil {
@@ -371,11 +372,11 @@ func applyPollingIntervals(client *thothos.Client) (icmpSecs, snmpSecs, pingTime
 	if icmpInterval > 0 {
 		icmpInterval = clampInterval(icmpInterval)
 		if lc != nil && lc.ICMP != nil {
-			lc.ICMP.SetInterval(icmpInterval)
-			icmpInterval = lc.ICMP.GetInterval() // the collector caps a very long one
 			if pingTimeout > 0 {
 				lc.ICMP.SetPingParams(0, pingTimeout)
 			}
+			lc.ICMP.SetInterval(icmpInterval)
+			icmpInterval = lc.ICMP.GetInterval() // the collector caps a very long one
 		}
 		icmpSecs = int(icmpInterval / time.Second)
 	}

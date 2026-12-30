@@ -184,15 +184,43 @@ func TestRunLoopWakes(t *testing.T) {
 	go func() { defer close(stopped); c.Start(ctx) }()
 	defer func() { cancel(); <-stopped }()
 
-	first := pollAfter(time.Time{})
-	c.SetInterval(20 * time.Millisecond)
-	pollAfter(first)
-
+	pollAfter(time.Time{})
 	// Edited, so removed and added again: checked at once, not an hour from now.
-	c.SetInterval(time.Hour)
 	c.RemoveDevice("wake")
 	c.AddDevice(&models.Device{ID: "wake", Hostname: "renamed", IPAddress: "127.0.0.1"})
-	pollAfter(time.Time{})
+	again := pollAfter(time.Time{})
+
+	c.SetInterval(20 * time.Millisecond)
+	pollAfter(again)
+}
+
+// TestAnAddedDeviceDoesNotMoveTheOthers: polling one new device between two cycles
+// leaves the rest on their own cadence.
+func TestAnAddedDeviceDoesNotMoveTheOthers(t *testing.T) {
+	c := NewCollector(nil, nil) // base interval 60s
+	c.AddDevice(&models.Device{ID: "old", ICMPInterval: 60})
+	t0 := time.Now()
+	c.devicesDue(t0)
+	c.AddDevice(&models.Device{ID: "new", ICMPInterval: 60})
+
+	if got := c.devicesNeverPolled(t0.Add(40 * time.Second)); len(got) != 1 || got[0].ID != "new" {
+		t.Fatalf("polled for the added device: %v, want only new", got)
+	}
+	if due := c.devicesDue(t0.Add(time.Minute)); len(due) != 1 || due[0].ID != "old" {
+		t.Errorf("due at the next cycle: %v, want old", due)
+	}
+}
+
+// TestAResultForARemovedDeviceIsDropped: a ping still running when its device is
+// removed or edited must not bring back the sample that was just forgotten.
+func TestAResultForARemovedDeviceIsDropped(t *testing.T) {
+	c := NewCollector(icmpLeakReg, newPollerTestDB(t))
+	c.SetPingParams(1, 10*time.Millisecond)
+	removed := &models.Device{ID: "gone", Hostname: "gone", IPAddress: "127.0.0.1"}
+	c.pollDevice(context.Background(), removed)
+	if _, ok := icmpLeakReg.StatusSampledAt(removed.ID, removed.IPAddress); ok {
+		t.Error("a removed device got a status sample")
+	}
 }
 
 // TestPollGap covers what the results reporter tells ThothOS about the time between

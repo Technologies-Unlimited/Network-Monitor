@@ -159,7 +159,7 @@ func (r *resultsReporter) reportOnce() {
 		if leftOut > 0 {
 			log.Warn().Int("devices", leftOut).Msg("Devices left out of the ThothOS report because they are no longer being checked")
 		} else {
-			log.Info().Msg("All devices are being checked again and are back in the ThothOS report")
+			log.Info().Msg("No device is left out of the ThothOS report any more")
 		}
 		r.leftOut = leftOut
 	}
