@@ -137,7 +137,10 @@ func scanNetwork(srv *server.Server) gin.HandlerFunc {
 						// Genuinely absent — create it.
 						if err := srv.DB.Create(device).Error; err != nil {
 							log.Error().Err(err).Str("ip", device.IPAddress).Msg("discovery: failed to persist discovered device")
+							continue
 						}
+						// Without this it is only polled after a restart.
+						wireDeviceIntoCollectors(srv.DB, device)
 					default:
 						// A transient READ error is NOT proof the device is
 						// absent; taking the create branch here would risk a

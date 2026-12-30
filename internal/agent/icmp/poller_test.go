@@ -216,10 +216,11 @@ func TestAnAddedDeviceDoesNotMoveTheOthers(t *testing.T) {
 func TestAResultForARemovedDeviceIsDropped(t *testing.T) {
 	c := NewCollector(icmpLeakReg, newPollerTestDB(t))
 	c.SetPingParams(1, 10*time.Millisecond)
-	removed := &models.Device{ID: "gone", Hostname: "gone", IPAddress: "127.0.0.1"}
-	c.pollDevice(context.Background(), removed)
-	if _, ok := icmpLeakReg.StatusSampledAt(removed.ID, removed.IPAddress); ok {
-		t.Error("a removed device got a status sample")
+	for _, address := range []string{"127.0.0.1", "no such name"} {
+		c.pollDevice(context.Background(), &models.Device{ID: "gone", Hostname: "gone", IPAddress: address})
+		if _, ok := icmpLeakReg.StatusSampledAt("gone", address); ok {
+			t.Errorf("a removed device at %q got a status sample", address)
+		}
 	}
 }
 

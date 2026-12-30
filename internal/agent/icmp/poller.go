@@ -207,13 +207,14 @@ func (c *Collector) deviceIntervalLocked(device *models.Device) time.Duration {
 	return c.interval
 }
 
-// PollGap returns the longest time that can pass between two polls of a device
+// PollGap returns the longest usual time between two polls of a device
 // whose own interval is deviceInterval seconds (0 = none). A device is polled on
 // the collector's cadence, so one that asks for more is still polled no faster
 // than that, and one that asks for less waits for the first cycle after it is due
 // (see devicesDue, whose half-cycle slack this rounds up). The next poll is timed
 // from the end of the last one, so the time a poll of all devices takes when none
-// of them answers counts too, in whole minutes.
+// of them answers counts too, in whole minutes. The first gap of a device added in
+// the second half of a cycle can be half a cycle longer; readers leave room for it.
 func (c *Collector) PollGap(deviceInterval int) time.Duration {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -420,6 +421,10 @@ func (c *Collector) pollDevices(ctx context.Context, devices []*models.Device) {
 func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 	pinger, err := probing.NewPinger(device.IPAddress)
 	if err != nil {
+		// A name lookup can take seconds: the device may be gone, or we may be stopping.
+		if ctx.Err() != nil || !c.monitored(device) {
+			return
+		}
 		log.Error().Err(err).Str("device", device.Hostname).Msg("Failed to create pinger")
 		c.metrics.RecordPingFailure(device.ID, device.IPAddress)
 		c.recordDown(device)

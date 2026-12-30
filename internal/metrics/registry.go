@@ -242,6 +242,12 @@ func (r *Registry) RecordDevicesMonitored(agentID, monitorType string, count flo
 // registry_lifecycle_test.go enumerates the Registry and fails if a per-device
 // Vec is left un-drained.
 func (r *Registry) ForgetDevice(deviceID string) {
+	// The sample goes first: a reader that still found it would read a gauge that is
+	// gone as 0, which means down.
+	r.sampledMu.Lock()
+	delete(r.sampledStatus, deviceID)
+	r.sampledMu.Unlock()
+
 	sel := prometheus.Labels{"device_id": deviceID}
 	r.DeviceStatus.DeletePartialMatch(sel)
 	r.PingLatency.DeletePartialMatch(sel)
@@ -252,8 +258,4 @@ func (r *Registry) ForgetDevice(deviceID string) {
 	r.SNMPSuccess.DeletePartialMatch(sel)
 	r.SNMPSuccess.DeletePartialMatch(sel)
 	r.SNMPFailure.DeletePartialMatch(sel)
-
-	r.sampledMu.Lock()
-	delete(r.sampledStatus, deviceID)
-	r.sampledMu.Unlock()
 }
