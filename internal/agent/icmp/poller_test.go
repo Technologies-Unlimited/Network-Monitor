@@ -3,6 +3,7 @@ package icmp
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -153,10 +154,10 @@ func TestSetLossThreshold(t *testing.T) {
 	}
 }
 
-// TestSetIntervalWakesTheRunLoop: a poller an hour from its next cycle polls on a
-// shorter interval at once. Otherwise every device would look unchecked for the
-// rest of that hour (ThothOS#1540).
-func TestSetIntervalWakesTheRunLoop(t *testing.T) {
+// TestRunLoopWakes: a poller an hour from its next cycle polls at once on a shorter
+// interval, and polls an added device at once. Otherwise they would look unchecked
+// for the rest of that hour (ThothOS#1540).
+func TestRunLoopWakes(t *testing.T) {
 	c := NewCollector(icmpLeakReg, newPollerTestDB(t))
 	c.SetInterval(time.Hour)
 	c.SetPingParams(1, 10*time.Millisecond)
@@ -186,29 +187,39 @@ func TestSetIntervalWakesTheRunLoop(t *testing.T) {
 	first := pollAfter(time.Time{})
 	c.SetInterval(20 * time.Millisecond)
 	pollAfter(first)
+
+	// Edited, so removed and added again: checked at once, not an hour from now.
+	c.SetInterval(time.Hour)
+	c.RemoveDevice("wake")
+	c.AddDevice(&models.Device{ID: "wake", Hostname: "renamed", IPAddress: "127.0.0.1"})
+	pollAfter(time.Time{})
 }
 
 // TestPollGap covers what the results reporter tells ThothOS about the time between
 // two checks of a device.
 func TestPollGap(t *testing.T) {
 	for name, tc := range map[string]struct {
-		cycle     time.Duration
-		device    time.Duration
-		lastCycle time.Duration
-		want      time.Duration
+		cycle   time.Duration
+		device  time.Duration
+		devices int
+		timeout time.Duration
+		want    time.Duration
 	}{
-		"the collector's own":          {time.Minute, 0, 0, time.Minute},
-		"a device asking for more":     {time.Minute, 10 * time.Second, 0, time.Minute},
-		"a slower device":              {time.Minute, time.Hour, 0, time.Hour + 30*time.Second},
-		"a poll that takes seconds":    {time.Minute, 0, 40 * time.Second, time.Minute},
-		"a poll that takes 15 minutes": {time.Minute, 0, 15*time.Minute + time.Second, 16 * time.Minute},
-		"a collector set to two days":  {48 * time.Hour, 0, 0, 12 * time.Hour},
-		"a device set to two days":     {time.Minute, 48 * time.Hour, 0, 12*time.Hour + 30*time.Second},
+		"the collector's own":           {time.Minute, 0, 1, 5 * time.Second, time.Minute},
+		"a device asking for more":      {time.Minute, 10 * time.Second, 1, 5 * time.Second, time.Minute},
+		"a slower device":               {time.Minute, time.Hour, 1, 5 * time.Second, time.Hour + 30*time.Second},
+		"1,000 devices, 5 seconds each": {time.Minute, 0, 1000, 5 * time.Second, time.Minute},
+		"1,500 devices, a minute each":  {time.Minute, 0, 1500, time.Minute, 16 * time.Minute},
+		"a collector set to two days":   {48 * time.Hour, 0, 1, 5 * time.Second, 12 * time.Hour},
+		"a device set to two days":      {time.Minute, 48 * time.Hour, 1, 5 * time.Second, 12*time.Hour + 30*time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := NewCollector(nil, nil)
 			c.SetInterval(tc.cycle)
-			c.lastCycle = tc.lastCycle
+			c.SetPingParams(0, tc.timeout)
+			for i := range tc.devices {
+				c.AddDevice(&models.Device{ID: strconv.Itoa(i)})
+			}
 			if got := c.PollGap(int(tc.device.Seconds())); got != tc.want {
 				t.Errorf("PollGap = %s, want %s", got, tc.want)
 			}

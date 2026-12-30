@@ -52,17 +52,17 @@ func TestRecordPacketLoss(t *testing.T) {
 	}
 }
 
-// TestHasStatusSampleAndErrNoSample is the never-polled fix: a device with no
-// recorded status must report HasStatusSample=false, and the LocalQuerier must
+// TestStatusSampledAtAndErrNoSample is the never-polled fix: a device with no
+// recorded status must report no sample, and the LocalQuerier must
 // return ErrNoSample for it — NOT the phantom 0 that GaugeVec.WithLabelValues
 // auto-creates (which read as "down" and fired false Device Down alerts). Once a
 // real status is recorded, the querier returns the true value.
-func TestHasStatusSampleAndErrNoSample(t *testing.T) {
+func TestStatusSampledAtAndErrNoSample(t *testing.T) {
 	q := NewLocalQuerier(reg)
 
 	const neverID = "dev-never-polled"
-	if reg.HasStatusSample(neverID) {
-		t.Fatalf("HasStatusSample=true for a never-recorded device")
+	if _, ok := reg.StatusSampledAt(neverID, "10.0.0.99"); ok {
+		t.Fatalf("a sample for a never-recorded device")
 	}
 	if _, err := q.DeviceStatus(neverID, "10.0.0.99"); err != ErrNoSample {
 		t.Errorf("DeviceStatus(never-polled) err=%v want ErrNoSample", err)
@@ -77,8 +77,8 @@ func TestHasStatusSampleAndErrNoSample(t *testing.T) {
 	// A real down sample (value 0) must be distinguishable from "no sample": it
 	// resolves to a genuine 0 with no error.
 	reg.RecordDeviceStatus(neverID, "10.0.0.99", 0)
-	if !reg.HasStatusSample(neverID) {
-		t.Fatalf("HasStatusSample=false after RecordDeviceStatus")
+	if _, ok := reg.StatusSampledAt(neverID, "10.0.0.99"); !ok {
+		t.Fatalf("no sample after RecordDeviceStatus")
 	}
 	v, err := q.DeviceStatus(neverID, "10.0.0.99")
 	if err != nil || v != 0 {

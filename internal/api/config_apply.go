@@ -372,6 +372,7 @@ func applyPollingIntervals(client *thothos.Client) (icmpSecs, snmpSecs, pingTime
 		icmpInterval = clampInterval(icmpInterval)
 		if lc != nil && lc.ICMP != nil {
 			lc.ICMP.SetInterval(icmpInterval)
+			icmpInterval = lc.ICMP.GetInterval() // the collector caps a very long one
 			if pingTimeout > 0 {
 				lc.ICMP.SetPingParams(0, pingTimeout)
 			}

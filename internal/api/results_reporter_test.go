@@ -284,13 +284,14 @@ func TestResultsReporter_LeavesOutADeviceWhoseChecksStopped(t *testing.T) {
 		age      time.Duration
 		sent     bool
 	}{
-		"every minute, between two reports": {60, 50 * time.Second, true},
-		"every minute, a slow cycle":        {60, 4 * time.Minute, true},
-		"every minute, stopped":             {60, 6 * time.Minute, false},
-		"hourly, between two checks":        {hour, 59 * time.Minute, true},
-		"hourly, stopped":                   {hour, 2*time.Hour + 2*time.Minute, false},
-		"daily, before ThothOS gives up":    {day, 22 * time.Hour, true},
-		"daily, before the next check":      {day, 23*time.Hour + time.Minute, false},
+		"every minute, between two reports":  {60, 50 * time.Second, true},
+		"every minute, a slow cycle":         {60, 4 * time.Minute, true},
+		"every minute, stopped":              {60, 6 * time.Minute, false},
+		"hourly, between two checks":         {hour, 59 * time.Minute, true},
+		"hourly, stopped":                    {hour, 2*time.Hour + 2*time.Minute, false},
+		"checked before the clock went back": {60, -2 * time.Hour, false},
+		"daily, before ThothOS gives up":     {day, 22 * time.Hour, true},
+		"daily, before the next check":       {day, 23*time.Hour + time.Minute, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db := newTestDB(t)

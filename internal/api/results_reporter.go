@@ -44,7 +44,10 @@ func checkTooOld(res thothos.MonitoringResult) bool {
 		return true
 	}
 	pollGap := time.Duration(res.PollIntervalSeconds) * time.Second
-	return time.Since(checkedAt) > min(max(2*pollGap, minCheckAge), maxCheckAge)
+	age := time.Since(checkedAt)
+	// A check from the future was stamped before the clock was set back. ThothOS
+	// would store it as made just now, on every report until the clock catches up.
+	return age < -time.Minute || age > min(max(2*pollGap, minCheckAge), maxCheckAge)
 }
 
 // DeviceSampleSource is the subset of the metrics querier the results reporter
@@ -153,7 +156,11 @@ func (r *resultsReporter) reportOnce() {
 	collected := len(r.pending)
 	r.pending = slices.DeleteFunc(r.pending, checkTooOld)
 	if leftOut := collected - len(r.pending); leftOut != r.leftOut {
-		log.Warn().Int("devices", leftOut).Msg("Devices left out of the ThothOS report because they are no longer being checked")
+		if leftOut > 0 {
+			log.Warn().Int("devices", leftOut).Msg("Devices left out of the ThothOS report because they are no longer being checked")
+		} else {
+			log.Info().Msg("All devices are being checked again and are back in the ThothOS report")
+		}
 		r.leftOut = leftOut
 	}
 

@@ -28,7 +28,7 @@ type Registry struct {
 	// reachable: prometheus GaugeVec.WithLabelValues auto-creates a child at
 	// value 0 on first access, so a never-polled device otherwise reads as a
 	// legitimate "0" (down) and fires false Device Down alerts. Callers ask
-	// HasStatusSample first and treat "not sampled" as UNKNOWN, not down.
+	// StatusSampledAt first and treat "not sampled" as UNKNOWN, not down.
 	sampledMu     sync.RWMutex
 	sampledStatus map[string]statusSample
 
@@ -146,7 +146,7 @@ func NewRegistry() *Registry {
 }
 
 // RecordDeviceStatus records device up/down status. It also marks the device
-// as having a real sample so HasStatusSample can distinguish "polled and down"
+// as having a real sample so StatusSampledAt can distinguish "polled and down"
 // (a genuine 0) from "never polled" (no sample → treated as unknown), and stamps
 // when that check finished: a report sends this time, never its own (ThothOS#1540).
 func (r *Registry) RecordDeviceStatus(deviceID, ipAddress string, status float64) {
@@ -156,18 +156,9 @@ func (r *Registry) RecordDeviceStatus(deviceID, ipAddress string, status float64
 	r.sampledMu.Unlock()
 }
 
-// HasStatusSample reports whether a real device-status sample has ever been
-// recorded for the device. Used by the local querier to return ErrNoSample for
-// never-polled devices instead of the auto-created gauge's phantom 0.
-func (r *Registry) HasStatusSample(deviceID string) bool {
-	r.sampledMu.RLock()
-	defer r.sampledMu.RUnlock()
-	_, ok := r.sampledStatus[deviceID]
-	return ok
-}
-
 // StatusSampledAt returns when the device was last measured at ipAddress, or
-// false when that address has never been. A ping still running when the address
+// false when that address has never been. The local querier asks it first and
+// returns ErrNoSample instead of the auto-created gauge's phantom 0. A ping still running when the address
 // is edited records the old one, which says nothing about the new one.
 func (r *Registry) StatusSampledAt(deviceID, ipAddress string) (time.Time, bool) {
 	r.sampledMu.RLock()
