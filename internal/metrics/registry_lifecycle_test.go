@@ -133,11 +133,11 @@ func TestForgetDeviceDrainsEveryPerDeviceSeries(t *testing.T) {
 func TestForgetDeviceClearsSampledStatus(t *testing.T) {
 	const dev = "gate-sampled-status-abc"
 	reg.RecordDeviceStatus(dev, "10.1.2.3", 1)
-	if !reg.HasStatusSample(dev) {
-		t.Fatalf("precondition: HasStatusSample=false after RecordDeviceStatus")
+	if _, ok := reg.StatusSampledAt(dev, "10.1.2.3"); !ok {
+		t.Fatalf("precondition: no sample after RecordDeviceStatus")
 	}
 	reg.ForgetDevice(dev)
-	if reg.HasStatusSample(dev) {
+	if _, ok := reg.StatusSampledAt(dev, "10.1.2.3"); ok {
 		t.Errorf("ForgetDevice left the sampledStatus entry — the map leaks one entry per removed device")
 	}
 }

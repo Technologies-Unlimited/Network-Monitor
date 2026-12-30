@@ -47,7 +47,7 @@ func TestRemoveDeviceDrainsMetrics(t *testing.T) {
 			t.Errorf("%s: RemoveDevice left %d orphaned series; want 0 (RemoveDevice must drain via ForgetDevice)", name, got)
 		}
 	}
-	if icmpLeakReg.HasStatusSample(dev.ID) {
+	if _, ok := icmpLeakReg.StatusSampledAt(dev.ID, dev.IPAddress); ok {
 		t.Errorf("RemoveDevice left the sampledStatus entry for the removed device")
 	}
 }

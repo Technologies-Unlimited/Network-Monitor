@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -27,9 +28,9 @@ type Registry struct {
 	// reachable: prometheus GaugeVec.WithLabelValues auto-creates a child at
 	// value 0 on first access, so a never-polled device otherwise reads as a
 	// legitimate "0" (down) and fires false Device Down alerts. Callers ask
-	// HasStatusSample first and treat "not sampled" as UNKNOWN, not down.
+	// StatusSampledAt first and treat "not sampled" as UNKNOWN, not down.
 	sampledMu     sync.RWMutex
-	sampledStatus map[string]struct{}
+	sampledStatus map[string]statusSample
 
 	// SNMP metrics
 	SNMPValue   *prometheus.GaugeVec
@@ -42,10 +43,16 @@ type Registry struct {
 	PollDuration     *prometheus.HistogramVec
 }
 
+// statusSample says when, and at which address, a device's status was measured.
+type statusSample struct {
+	ipAddress string
+	at        time.Time
+}
+
 // NewRegistry creates and registers all Prometheus metrics
 func NewRegistry() *Registry {
 	return &Registry{
-		sampledStatus: make(map[string]struct{}),
+		sampledStatus: make(map[string]statusSample),
 
 		DeviceStatus: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -139,23 +146,25 @@ func NewRegistry() *Registry {
 }
 
 // RecordDeviceStatus records device up/down status. It also marks the device
-// as having a real sample so HasStatusSample can distinguish "polled and down"
-// (a genuine 0) from "never polled" (no sample → treated as unknown).
+// as having a real sample so StatusSampledAt can distinguish "polled and down"
+// (a genuine 0) from "never polled" (no sample → treated as unknown), and stamps
+// when that check finished: a report sends this time, never its own (ThothOS#1540).
 func (r *Registry) RecordDeviceStatus(deviceID, ipAddress string, status float64) {
 	r.DeviceStatus.WithLabelValues(deviceID, ipAddress, "").Set(status)
 	r.sampledMu.Lock()
-	r.sampledStatus[deviceID] = struct{}{}
+	r.sampledStatus[deviceID] = statusSample{ipAddress: ipAddress, at: time.Now()}
 	r.sampledMu.Unlock()
 }
 
-// HasStatusSample reports whether a real device-status sample has ever been
-// recorded for the device. Used by the local querier to return ErrNoSample for
-// never-polled devices instead of the auto-created gauge's phantom 0.
-func (r *Registry) HasStatusSample(deviceID string) bool {
+// StatusSampledAt returns when the device was last measured at ipAddress, or
+// false when that address has never been. The local querier asks it first and
+// returns ErrNoSample instead of the auto-created gauge's phantom 0. A ping still running when the address
+// is edited records the old one, which says nothing about the new one.
+func (r *Registry) StatusSampledAt(deviceID, ipAddress string) (time.Time, bool) {
 	r.sampledMu.RLock()
 	defer r.sampledMu.RUnlock()
-	_, ok := r.sampledStatus[deviceID]
-	return ok
+	sample, ok := r.sampledStatus[deviceID]
+	return sample.at, ok && sample.ipAddress == ipAddress
 }
 
 // RecordPacketLoss records the ICMP packet-loss percentage (0-100) for a device.
@@ -233,6 +242,12 @@ func (r *Registry) RecordDevicesMonitored(agentID, monitorType string, count flo
 // registry_lifecycle_test.go enumerates the Registry and fails if a per-device
 // Vec is left un-drained.
 func (r *Registry) ForgetDevice(deviceID string) {
+	// The sample goes first: a reader that still found it would read a gauge that is
+	// gone as 0, which means down.
+	r.sampledMu.Lock()
+	delete(r.sampledStatus, deviceID)
+	r.sampledMu.Unlock()
+
 	sel := prometheus.Labels{"device_id": deviceID}
 	r.DeviceStatus.DeletePartialMatch(sel)
 	r.PingLatency.DeletePartialMatch(sel)
@@ -243,8 +258,4 @@ func (r *Registry) ForgetDevice(deviceID string) {
 	r.SNMPSuccess.DeletePartialMatch(sel)
 	r.SNMPSuccess.DeletePartialMatch(sel)
 	r.SNMPFailure.DeletePartialMatch(sel)
-
-	r.sampledMu.Lock()
-	delete(r.sampledStatus, deviceID)
-	r.sampledMu.Unlock()
 }

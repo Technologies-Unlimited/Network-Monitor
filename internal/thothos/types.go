@@ -243,15 +243,20 @@ type HeartbeatStatus struct {
 //     the whole batch) — never-polled/unknown devices are excluded upstream.
 //   - latencyMs/packetLossPct are optional; a nil pointer omits the field (so a
 //     genuine 0 is still sent, distinct from "not measured").
-//   - checkedAt is an optional ISO-8601 string (server defaults to now()).
+//   - checkedAt is when the device was last checked, as an ISO-8601 string, never
+//     when the report was sent (ThothOS#1540). It moves only with a new check.
+//   - pollIntervalSeconds is how often this device is checked. ThothOS stops
+//     trusting an "up" three missed checks after checkedAt, so a device checked
+//     hourly needs it to not read "unknown" between checks. Older servers ignore it.
 type MonitoringResult struct {
-	DeviceName    string   `json:"deviceName"`
-	IPAddress     string   `json:"ipAddress"`
-	DeviceType    string   `json:"deviceType,omitempty"`
-	Status        string   `json:"status"`
-	LatencyMs     *float64 `json:"latencyMs,omitempty"`
-	PacketLossPct *float64 `json:"packetLossPct,omitempty"`
-	CheckedAt     string   `json:"checkedAt,omitempty"`
+	DeviceName          string   `json:"deviceName"`
+	IPAddress           string   `json:"ipAddress"`
+	DeviceType          string   `json:"deviceType,omitempty"`
+	Status              string   `json:"status"`
+	LatencyMs           *float64 `json:"latencyMs,omitempty"`
+	PacketLossPct       *float64 `json:"packetLossPct,omitempty"`
+	CheckedAt           string   `json:"checkedAt,omitempty"`
+	PollIntervalSeconds int      `json:"pollIntervalSeconds,omitempty"`
 }
 
 // MonitoringReportResult is ThothOS's response to reportMonitoringResults: how

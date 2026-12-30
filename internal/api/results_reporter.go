@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -25,6 +26,30 @@ var resultsReportInterval = 30 * time.Second
 // single-proxy device count, so it only ever trims during a long outage.
 const maxBufferedResults = 10000
 
+// minCheckAge and maxCheckAge bound how old a device's last check may be for the
+// device to still be reported (see checkTooOld). ThothOS stops trusting an "up"
+// after 15 minutes at the earliest and one day at the latest; both bounds stay
+// below that, so a device ThothOS has set to unknown is never reported up again
+// from the same old check.
+const (
+	minCheckAge = 5 * time.Minute
+	maxCheckAge = 23 * time.Hour
+)
+
+// checkTooOld reports whether the check behind a result no longer says how the
+// device is now: two polls are missing. ThothOS waits for three.
+func checkTooOld(res thothos.MonitoringResult) bool {
+	checkedAt, err := time.Parse(time.RFC3339, res.CheckedAt)
+	if err != nil {
+		return true
+	}
+	pollGap := time.Duration(res.PollIntervalSeconds) * time.Second
+	age := time.Since(checkedAt)
+	// A check from the future was stamped before the clock was set back. ThothOS
+	// would store it as made just now, on every report until the clock catches up.
+	return age < -time.Minute || age > min(max(2*pollGap, minCheckAge), maxCheckAge)
+}
+
 // DeviceSampleSource is the subset of the metrics querier the results reporter
 // needs to read a device's latest ICMP sample. It is an interface (not the
 // concrete *metrics.LocalQuerier) so the reporter is decoupled from the metrics
@@ -36,6 +61,7 @@ type DeviceSampleSource interface {
 	DeviceStatus(deviceID, ipAddress string) (float64, error)
 	PingLatency(deviceID, ipAddress string) (float64, error)
 	PacketLoss(deviceID, ipAddress string) (float64, error)
+	StatusSampledAt(deviceID, ipAddress string) (time.Time, error)
 }
 
 var (
@@ -84,6 +110,9 @@ type resultsReporter struct {
 	// the freshest state per device rather than a growing pile of stale dupes,
 	// and hard-capped at maxBuffer (oldest dropped).
 	pending []thothos.MonitoringResult
+	// leftOut is how many devices the last report left out for want of a recent
+	// check, so the log says it when the number changes and not every tick.
+	leftOut int
 }
 
 // runResultsReporter runs the reporter loop until ctx is cancelled
@@ -110,7 +139,7 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 			log.Info().Msg("ThothOS results reporter stopped")
 			return
 		case <-ticker.C:
-			reporter.reportOnce(time.Now())
+			reporter.reportOnce()
 		}
 	}
 }
@@ -118,9 +147,22 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 // reportOnce collects the current device states, merges them into the pending
 // buffer, and attempts a single-shot report. On success the buffer is cleared;
 // on failure it is retained (carried forward) so no observed state is lost.
-func (r *resultsReporter) reportOnce(now time.Time) {
-	snapshot := collectDeviceResults(r.db, r.src, now)
+func (r *resultsReporter) reportOnce() {
+	snapshot := collectDeviceResults(r.db, r.src)
 	r.enqueue(snapshot)
+	// A device whose checks stopped is left out, like one that was never polled, and
+	// ThothOS then turns its "up" into unknown (a "down" stays, with the time of its
+	// check). That goes for a carried result as well.
+	collected := len(r.pending)
+	r.pending = slices.DeleteFunc(r.pending, checkTooOld)
+	if leftOut := collected - len(r.pending); leftOut != r.leftOut {
+		if leftOut > 0 {
+			log.Warn().Int("devices", leftOut).Msg("Devices left out of the ThothOS report because they are no longer being checked")
+		} else {
+			log.Info().Msg("No device is left out of the ThothOS report any more")
+		}
+		r.leftOut = leftOut
+	}
 
 	if len(r.pending) == 0 {
 		return
@@ -179,7 +221,11 @@ func resultKey(res thothos.MonitoringResult) string {
 // with a REAL status sample this process lifetime are included — a never-polled
 // device is "unknown" and is skipped, never reported as down. Returns nil when
 // there is nothing to report (no DB, no source, or no sampled devices).
-func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []thothos.MonitoringResult {
+//
+// CheckedAt is the time of the CHECK, not of this report (ThothOS#1540). Reports go
+// out more often than devices are pinged, and they keep going out when pinging
+// stops: stamping the report time made an old "up" look freshly checked forever.
+func collectDeviceResults(db *gorm.DB, src DeviceSampleSource) []thothos.MonitoringResult {
 	if db == nil || src == nil {
 		return nil
 	}
@@ -190,7 +236,6 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []
 		return nil
 	}
 
-	checkedAt := now.UTC().Format(time.RFC3339)
 	results := make([]thothos.MonitoringResult, 0, len(devices))
 
 	for i := range devices {
@@ -201,10 +246,17 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []
 			continue
 		}
 
-		statusVal, err := src.DeviceStatus(device.ID, device.IPAddress)
+		// The time is read BEFORE the status: a check that lands between the two
+		// reads then goes out under the older time and is corrected by the next
+		// report. The other order could stamp an old status as newly checked.
+		checkedAt, err := src.StatusSampledAt(device.ID, device.IPAddress)
 		if err != nil {
 			// No sample this lifetime -> unknown. Do NOT report (a never-polled
 			// device is not "down").
+			continue
+		}
+		statusVal, err := src.DeviceStatus(device.ID, device.IPAddress)
+		if err != nil {
 			continue
 		}
 
@@ -218,7 +270,10 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []
 			IPAddress:  device.IPAddress,
 			DeviceType: device.DeviceType,
 			Status:     status,
-			CheckedAt:  checkedAt,
+			CheckedAt:  checkedAt.UTC().Format(time.RFC3339),
+		}
+		if lc := GetCollectors(); lc != nil && lc.ICMP != nil {
+			result.PollIntervalSeconds = int(lc.ICMP.PollGap(device.ICMPInterval).Seconds())
 		}
 
 		// Latency is only meaningful for a reachable device; a down device's
