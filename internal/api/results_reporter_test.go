@@ -35,7 +35,7 @@ func (s stubSource) DeviceStatus(id, _ string) (float64, error) {
 	}
 	return 0, errNoStubSample
 }
-func (s stubSource) StatusSampledAt(id string) (time.Time, error) {
+func (s stubSource) StatusSampledAt(id, _ string) (time.Time, error) {
 	if _, ok := s.status[id]; !ok {
 		return time.Time{}, errNoStubSample
 	}
@@ -187,6 +187,10 @@ func TestResultsReporter_CarryForwardOnFailure(t *testing.T) {
 	}
 }
 
+// reporterReg is this package's one registry: a second NewRegistry in a test
+// binary panics on duplicate Prometheus registration.
+var reporterReg = metrics.NewRegistry()
+
 // TestResultsReporter_SendsTheTimeOfTheCheck runs the real registry behind the
 // reporter (ThothOS#1540). One check held across several reports keeps its time,
 // through a failed send too; the next check, up or down, moves it.
@@ -196,7 +200,7 @@ func TestResultsReporter_SendsTheTimeOfTheCheck(t *testing.T) {
 	if err := db.Create(&models.Device{ID: id, Hostname: "r1", IPAddress: ip, DeviceType: "router"}).Error; err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	reg := metrics.NewRegistry()
+	reg := reporterReg
 	t.Cleanup(func() { reg.ForgetDevice(id) })
 	src := metrics.NewLocalQuerier(reg)
 	client := &stubResultsClient{}
@@ -212,7 +216,7 @@ func TestResultsReporter_SendsTheTimeOfTheCheck(t *testing.T) {
 	}
 
 	reg.RecordDeviceStatus(id, ip, 1)
-	checked, _ := reg.StatusSampledAt(id)
+	checked, _ := reg.StatusSampledAt(id, ip)
 	want := checked.UTC().Format(time.RFC3339)
 
 	if got := sent().CheckedAt; got != want {

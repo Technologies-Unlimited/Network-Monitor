@@ -27,6 +27,10 @@ const (
 	// still RECORDING partial loss; a ThothOS ICMP monitoring template can
 	// lower it (e.g. 25) to make a degraded link alert.
 	defaultLossThreshold = 100.0
+	// maxICMPInterval is the longest a device goes without a check, whatever longer
+	// interval is set. ThothOS trusts an "up" for one day at most, so a device
+	// checked less often would read unknown between two checks.
+	maxICMPInterval = 12 * time.Hour
 )
 
 // Collector handles ICMP ping polling for devices
@@ -46,6 +50,12 @@ type Collector struct {
 	// ICMPInterval (previously a dead field) throttles that device on top of
 	// the collector-wide base cadence. Guarded by mu.
 	lastPolled map[string]time.Time
+	// lastCycle is how long the last poll of all due devices took. The next one is
+	// timed from its end, so it is part of the gap between two polls. Guarded by mu.
+	lastCycle time.Duration
+	// retuned wakes the run loop when SetInterval changes the interval, so a
+	// shorter one does not wait for the timer of the longer one.
+	retuned chan struct{}
 
 	// Raw-socket privilege health. On an unprivileged Linux/container install
 	// every ping fails; instead of silently flipping every device to "down"
@@ -68,6 +78,7 @@ func NewCollector(registry *metrics.Registry, db *gorm.DB) *Collector {
 		pingTimeout:   defaultPingTimeout,
 		lossThreshold: defaultLossThreshold,
 		lastPolled:    make(map[string]time.Time),
+		retuned:       make(chan struct{}, 1),
 	}
 }
 
@@ -104,9 +115,20 @@ func (c *Collector) SetInterval(interval time.Duration) {
 	if interval <= 0 {
 		return
 	}
+	if interval > maxICMPInterval {
+		log.Warn().Dur("interval", interval).Dur("used", maxICMPInterval).Msg("ICMP interval is longer than ThothOS trusts a check; polling more often")
+		interval = maxICMPInterval
+	}
 	c.mu.Lock()
+	changed := c.interval != interval
 	c.interval = interval
 	c.mu.Unlock()
+	if changed {
+		select {
+		case c.retuned <- struct{}{}:
+		default: // a wake-up is already waiting
+		}
+	}
 }
 
 // GetInterval returns the current polling interval.
@@ -174,7 +196,7 @@ func lossToStatus(loss, threshold float64) string {
 // Caller must hold mu.
 func (c *Collector) deviceIntervalLocked(device *models.Device) time.Duration {
 	if device.ICMPInterval > 0 {
-		return time.Duration(device.ICMPInterval) * time.Second
+		return min(time.Duration(device.ICMPInterval)*time.Second, maxICMPInterval)
 	}
 	return c.interval
 }
@@ -183,14 +205,16 @@ func (c *Collector) deviceIntervalLocked(device *models.Device) time.Duration {
 // whose own interval is deviceInterval seconds (0 = none). A device is polled on
 // the collector's cadence, so one that asks for more is still polled no faster
 // than that, and one that asks for less waits for the first cycle after it is due
-// (see devicesDue, whose half-cycle slack this rounds up).
+// (see devicesDue, whose half-cycle slack this rounds up). Whole minutes that a
+// poll of all devices takes count too; less is noise.
 func (c *Collector) PollGap(deviceInterval int) time.Duration {
-	base := c.GetInterval()
-	own := time.Duration(deviceInterval) * time.Second
-	if own <= base {
-		return base
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	gap := c.interval
+	if own := c.deviceIntervalLocked(&models.Device{ICMPInterval: deviceInterval}); own > gap {
+		gap = own + c.interval/2
 	}
-	return own + base/2
+	return gap + c.lastCycle.Truncate(time.Minute)
 }
 
 // devicesDue returns the devices that are due for polling at time now and stamps
@@ -269,20 +293,24 @@ func (c *Collector) rawSocketUnavailable() bool {
 // (every ping will still fail; the operator at least knows why).
 //
 // The loop re-reads the interval each cycle (via a per-cycle timer rather than
-// a fixed ticker) so a SetInterval call from the config-apply step retunes the
-// cadence on the NEXT cycle instead of being silently ignored.
+// a fixed ticker), and a SetInterval call from the config-apply step re-arms the
+// timer at once: the next cycle is one interval after the last one ended.
 func (c *Collector) Start(ctx context.Context) {
 	c.checkPrivilege()
 
 	log.Info().Dur("interval", c.GetInterval()).Msg("ICMP collector started")
 
 	c.pollAllDevices(ctx)
+	lastEnd := time.Now()
 
 	for {
-		timer := time.NewTimer(c.GetInterval())
+		timer := time.NewTimer(time.Until(lastEnd.Add(c.GetInterval())))
 		select {
 		case <-timer.C:
 			c.pollAllDevices(ctx)
+			lastEnd = time.Now()
+		case <-c.retuned:
+			timer.Stop()
 		case <-ctx.Done():
 			timer.Stop()
 			log.Info().Msg("ICMP collector stopped")
@@ -339,7 +367,8 @@ func probePrivilege() error {
 // devices are "due" honors each device's per-device ICMPInterval on top of the
 // collector-wide base cadence (see devicesDue).
 func (c *Collector) pollAllDevices(ctx context.Context) {
-	devices := c.devicesDue(time.Now())
+	start := time.Now()
+	devices := c.devicesDue(start)
 
 	var wg sync.WaitGroup
 	// Use semaphore to limit concurrent pings (avoid overwhelming network)
@@ -357,6 +386,10 @@ func (c *Collector) pollAllDevices(ctx context.Context) {
 	}
 
 	wg.Wait()
+
+	c.mu.Lock()
+	c.lastCycle = time.Since(start)
+	c.mu.Unlock()
 }
 
 // pollDevice performs a single ping to a device, records its packet loss, and

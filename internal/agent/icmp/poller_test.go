@@ -1,12 +1,13 @@
 package icmp
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -117,7 +118,7 @@ func TestLossToStatus(t *testing.T) {
 		want            string
 	}{
 		{0, 100, "up"},
-		{75, 100, "up"},   // partial loss under a 100 threshold is up-but-degraded
+		{75, 100, "up"},    // partial loss under a 100 threshold is up-but-degraded
 		{100, 100, "down"}, // total loss is always down
 		{25, 25, "down"},   // at threshold = down
 		{24, 25, "up"},
@@ -152,12 +153,75 @@ func TestSetLossThreshold(t *testing.T) {
 	}
 }
 
+// TestSetIntervalWakesTheRunLoop: a poller an hour from its next cycle polls on a
+// shorter interval at once. Otherwise every device would look unchecked for the
+// rest of that hour (ThothOS#1540).
+func TestSetIntervalWakesTheRunLoop(t *testing.T) {
+	c := NewCollector(icmpLeakReg, newPollerTestDB(t))
+	c.SetInterval(time.Hour)
+	c.SetPingParams(1, 10*time.Millisecond)
+	c.AddDevice(&models.Device{ID: "wake", Hostname: "wake", IPAddress: "127.0.0.1"})
+	t.Cleanup(func() { c.RemoveDevice("wake") })
+	polled := func() time.Time {
+		c.mu.RLock()
+		defer c.mu.RUnlock()
+		return c.lastPolled["wake"]
+	}
+	pollAfter := func(last time.Time) time.Time {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if at := polled(); at.After(last) {
+				return at
+			}
+		}
+		t.Fatalf("no poll after %s", last)
+		return last
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); c.Start(ctx) }()
+	defer func() { cancel(); <-stopped }()
+
+	first := pollAfter(time.Time{})
+	c.SetInterval(20 * time.Millisecond)
+	pollAfter(first)
+}
+
+// TestPollGap covers what the results reporter tells ThothOS about the time between
+// two checks of a device.
+func TestPollGap(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cycle     time.Duration
+		device    time.Duration
+		lastCycle time.Duration
+		want      time.Duration
+	}{
+		"the collector's own":          {time.Minute, 0, 0, time.Minute},
+		"a device asking for more":     {time.Minute, 10 * time.Second, 0, time.Minute},
+		"a slower device":              {time.Minute, time.Hour, 0, time.Hour + 30*time.Second},
+		"a poll that takes seconds":    {time.Minute, 0, 40 * time.Second, time.Minute},
+		"a poll that takes 15 minutes": {time.Minute, 0, 15*time.Minute + time.Second, 16 * time.Minute},
+		"a collector set to two days":  {48 * time.Hour, 0, 0, 12 * time.Hour},
+		"a device set to two days":     {time.Minute, 48 * time.Hour, 0, 12*time.Hour + 30*time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewCollector(nil, nil)
+			c.SetInterval(tc.cycle)
+			c.lastCycle = tc.lastCycle
+			if got := c.PollGap(int(tc.device.Seconds())); got != tc.want {
+				t.Errorf("PollGap = %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestDevicesDuePerDeviceInterval proves Device.ICMPInterval (a dead field
 // before) actually throttles a device relative to the collector base cadence: a
 // device with a longer per-device interval is skipped on cycles a base-cadence
 // device is polled.
 func TestDevicesDuePerDeviceInterval(t *testing.T) {
-	c := NewCollector(nil, nil) // base interval 60s
+	c := NewCollector(nil, nil)                                                       // base interval 60s
 	c.AddDevice(&models.Device{ID: "base", IPAddress: "10.0.0.1", ICMPInterval: 0})   // uses base cadence
 	c.AddDevice(&models.Device{ID: "slow", IPAddress: "10.0.0.2", ICMPInterval: 300}) // 5-min cadence
 

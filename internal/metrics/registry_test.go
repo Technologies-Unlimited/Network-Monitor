@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -118,5 +119,25 @@ func TestPingCountsRealAvailability(t *testing.T) {
 	uptime := success / (success + failure) * 100
 	if uptime != 75 {
 		t.Errorf("derived availability=%v%% want 75%%", uptime)
+	}
+}
+
+// TestStatusOfAnotherAddressIsNoSample: a ping still running when a device's
+// address is edited records the old address. The new one reads as never checked,
+// not as the 0 (down) of a gauge nobody set.
+func TestStatusOfAnotherAddressIsNoSample(t *testing.T) {
+	const id = "readdressed"
+	q := NewLocalQuerier(reg)
+	t.Cleanup(func() { reg.ForgetDevice(id) })
+	reg.RecordDeviceStatus(id, "10.0.0.1", 1)
+
+	if up, err := q.DeviceStatus(id, "10.0.0.1"); err != nil || up != 1 {
+		t.Errorf("the address that was checked reads %v, %v", up, err)
+	}
+	if _, err := q.DeviceStatus(id, "10.0.0.2"); !errors.Is(err, ErrNoSample) {
+		t.Errorf("an address nobody checked: err = %v, want ErrNoSample", err)
+	}
+	if _, err := q.StatusSampledAt(id, "10.0.0.2"); !errors.Is(err, ErrNoSample) {
+		t.Errorf("check time of an address nobody checked: err = %v, want ErrNoSample", err)
 	}
 }

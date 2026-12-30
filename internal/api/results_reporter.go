@@ -58,7 +58,7 @@ type DeviceSampleSource interface {
 	DeviceStatus(deviceID, ipAddress string) (float64, error)
 	PingLatency(deviceID, ipAddress string) (float64, error)
 	PacketLoss(deviceID, ipAddress string) (float64, error)
-	StatusSampledAt(deviceID string) (time.Time, error)
+	StatusSampledAt(deviceID, ipAddress string) (time.Time, error)
 }
 
 var (
@@ -107,6 +107,9 @@ type resultsReporter struct {
 	// the freshest state per device rather than a growing pile of stale dupes,
 	// and hard-capped at maxBuffer (oldest dropped).
 	pending []thothos.MonitoringResult
+	// leftOut is how many devices the last report left out for want of a recent
+	// check, so the log says it when the number changes and not every tick.
+	leftOut int
 }
 
 // runResultsReporter runs the reporter loop until ctx is cancelled
@@ -145,8 +148,14 @@ func (r *resultsReporter) reportOnce() {
 	snapshot := collectDeviceResults(r.db, r.src)
 	r.enqueue(snapshot)
 	// A device whose checks stopped is left out, like one that was never polled, and
-	// ThothOS then sets it to unknown. That goes for a carried result as well.
+	// ThothOS then turns its "up" into unknown (a "down" stays, with the time of its
+	// check). That goes for a carried result as well.
+	collected := len(r.pending)
 	r.pending = slices.DeleteFunc(r.pending, checkTooOld)
+	if leftOut := collected - len(r.pending); leftOut != r.leftOut {
+		log.Warn().Int("devices", leftOut).Msg("Devices left out of the ThothOS report because they are no longer being checked")
+		r.leftOut = leftOut
+	}
 
 	if len(r.pending) == 0 {
 		return
@@ -233,7 +242,7 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource) []thothos.Monitor
 		// The time is read BEFORE the status: a check that lands between the two
 		// reads then goes out under the older time and is corrected by the next
 		// report. The other order could stamp an old status as newly checked.
-		checkedAt, err := src.StatusSampledAt(device.ID)
+		checkedAt, err := src.StatusSampledAt(device.ID, device.IPAddress)
 		if err != nil {
 			// No sample this lifetime -> unknown. Do NOT report (a never-polled
 			// device is not "down").

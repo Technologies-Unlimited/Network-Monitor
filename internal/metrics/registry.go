@@ -30,7 +30,7 @@ type Registry struct {
 	// legitimate "0" (down) and fires false Device Down alerts. Callers ask
 	// HasStatusSample first and treat "not sampled" as UNKNOWN, not down.
 	sampledMu     sync.RWMutex
-	sampledStatus map[string]time.Time
+	sampledStatus map[string]statusSample
 
 	// SNMP metrics
 	SNMPValue   *prometheus.GaugeVec
@@ -43,10 +43,16 @@ type Registry struct {
 	PollDuration     *prometheus.HistogramVec
 }
 
+// statusSample says when, and at which address, a device's status was measured.
+type statusSample struct {
+	ipAddress string
+	at        time.Time
+}
+
 // NewRegistry creates and registers all Prometheus metrics
 func NewRegistry() *Registry {
 	return &Registry{
-		sampledStatus: make(map[string]time.Time),
+		sampledStatus: make(map[string]statusSample),
 
 		DeviceStatus: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -146,7 +152,7 @@ func NewRegistry() *Registry {
 func (r *Registry) RecordDeviceStatus(deviceID, ipAddress string, status float64) {
 	r.DeviceStatus.WithLabelValues(deviceID, ipAddress, "").Set(status)
 	r.sampledMu.Lock()
-	r.sampledStatus[deviceID] = time.Now()
+	r.sampledStatus[deviceID] = statusSample{ipAddress: ipAddress, at: time.Now()}
 	r.sampledMu.Unlock()
 }
 
@@ -160,13 +166,14 @@ func (r *Registry) HasStatusSample(deviceID string) bool {
 	return ok
 }
 
-// StatusSampledAt returns when the device's current up/down status was measured,
-// or false when it has never been.
-func (r *Registry) StatusSampledAt(deviceID string) (time.Time, bool) {
+// StatusSampledAt returns when the device was last measured at ipAddress, or
+// false when that address has never been. A ping still running when the address
+// is edited records the old one, which says nothing about the new one.
+func (r *Registry) StatusSampledAt(deviceID, ipAddress string) (time.Time, bool) {
 	r.sampledMu.RLock()
 	defer r.sampledMu.RUnlock()
-	at, ok := r.sampledStatus[deviceID]
-	return at, ok
+	sample, ok := r.sampledStatus[deviceID]
+	return sample.at, ok && sample.ipAddress == ipAddress
 }
 
 // RecordPacketLoss records the ICMP packet-loss percentage (0-100) for a device.
