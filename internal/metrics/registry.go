@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
@@ -29,7 +30,7 @@ type Registry struct {
 	// legitimate "0" (down) and fires false Device Down alerts. Callers ask
 	// HasStatusSample first and treat "not sampled" as UNKNOWN, not down.
 	sampledMu     sync.RWMutex
-	sampledStatus map[string]struct{}
+	sampledStatus map[string]time.Time
 
 	// SNMP metrics
 	SNMPValue   *prometheus.GaugeVec
@@ -45,7 +46,7 @@ type Registry struct {
 // NewRegistry creates and registers all Prometheus metrics
 func NewRegistry() *Registry {
 	return &Registry{
-		sampledStatus: make(map[string]struct{}),
+		sampledStatus: make(map[string]time.Time),
 
 		DeviceStatus: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -140,11 +141,12 @@ func NewRegistry() *Registry {
 
 // RecordDeviceStatus records device up/down status. It also marks the device
 // as having a real sample so HasStatusSample can distinguish "polled and down"
-// (a genuine 0) from "never polled" (no sample → treated as unknown).
+// (a genuine 0) from "never polled" (no sample → treated as unknown), and stamps
+// when that check finished: a report sends this time, never its own (ThothOS#1540).
 func (r *Registry) RecordDeviceStatus(deviceID, ipAddress string, status float64) {
 	r.DeviceStatus.WithLabelValues(deviceID, ipAddress, "").Set(status)
 	r.sampledMu.Lock()
-	r.sampledStatus[deviceID] = struct{}{}
+	r.sampledStatus[deviceID] = time.Now()
 	r.sampledMu.Unlock()
 }
 
@@ -156,6 +158,15 @@ func (r *Registry) HasStatusSample(deviceID string) bool {
 	defer r.sampledMu.RUnlock()
 	_, ok := r.sampledStatus[deviceID]
 	return ok
+}
+
+// StatusSampledAt returns when the device's current up/down status was measured,
+// or false when it has never been.
+func (r *Registry) StatusSampledAt(deviceID string) (time.Time, bool) {
+	r.sampledMu.RLock()
+	defer r.sampledMu.RUnlock()
+	at, ok := r.sampledStatus[deviceID]
+	return at, ok
 }
 
 // RecordPacketLoss records the ICMP packet-loss percentage (0-100) for a device.

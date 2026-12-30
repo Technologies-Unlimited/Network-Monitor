@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/metrics"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/thothos"
 )
@@ -21,13 +22,27 @@ type stubSource struct {
 	status  map[string]float64
 	latency map[string]float64
 	loss    map[string]float64
+	// checkedAt is when each device was last checked; one with a status and no
+	// time here was checked at stubCheckedAt.
+	checkedAt map[string]time.Time
 }
+
+var stubCheckedAt = time.Date(2026, 7, 10, 0, 0, 0, 0, time.UTC)
 
 func (s stubSource) DeviceStatus(id, _ string) (float64, error) {
 	if v, ok := s.status[id]; ok {
 		return v, nil
 	}
 	return 0, errNoStubSample
+}
+func (s stubSource) StatusSampledAt(id string) (time.Time, error) {
+	if _, ok := s.status[id]; !ok {
+		return time.Time{}, errNoStubSample
+	}
+	if at, ok := s.checkedAt[id]; ok {
+		return at, nil
+	}
+	return stubCheckedAt, nil
 }
 func (s stubSource) PingLatency(id, _ string) (float64, error) {
 	if v, ok := s.latency[id]; ok {
@@ -87,7 +102,7 @@ func TestCollectDeviceResults(t *testing.T) {
 		loss:    map[string]float64{"up-dev": 0, "down-dev": 100},
 	}
 
-	results := collectDeviceResults(db, src, time.Date(2026, 7, 10, 0, 0, 0, 0, time.UTC))
+	results := collectDeviceResults(db, src)
 
 	byName := map[string]thothos.MonitoringResult{}
 	for _, r := range results {
@@ -117,8 +132,8 @@ func TestCollectDeviceResults(t *testing.T) {
 	if up.DeviceType != "router" {
 		t.Errorf("up device type = %q, want router", up.DeviceType)
 	}
-	if _, err := time.Parse(time.RFC3339, up.CheckedAt); err != nil {
-		t.Errorf("checkedAt = %q is not RFC3339: %v", up.CheckedAt, err)
+	if up.CheckedAt != "2026-07-10T00:00:00Z" {
+		t.Errorf("checkedAt = %q, want the time the device was checked", up.CheckedAt)
 	}
 
 	down, ok := byName["router-down"]
@@ -151,7 +166,7 @@ func TestResultsReporter_CarryForwardOnFailure(t *testing.T) {
 	client := &stubResultsClient{fail: true}
 	reporter := &resultsReporter{client: client, db: db, src: src, proxyName: "proxy", maxBuffer: maxBufferedResults}
 
-	reporter.reportOnce(time.Now())
+	reporter.reportOnce()
 	if client.calls != 1 {
 		t.Fatalf("client called %d times, want 1", client.calls)
 	}
@@ -160,7 +175,7 @@ func TestResultsReporter_CarryForwardOnFailure(t *testing.T) {
 	}
 
 	client.fail = false
-	reporter.reportOnce(time.Now())
+	reporter.reportOnce()
 	if client.calls != 2 {
 		t.Fatalf("client called %d times, want 2", client.calls)
 	}
@@ -169,6 +184,86 @@ func TestResultsReporter_CarryForwardOnFailure(t *testing.T) {
 	}
 	if len(client.lastResults) != 1 || client.lastResults[0].DeviceName != "r1" {
 		t.Errorf("second send should carry the device; got %+v", client.lastResults)
+	}
+}
+
+// TestResultsReporter_SendsTheTimeOfTheCheck runs the real registry behind the
+// reporter (ThothOS#1540). One check held across several reports keeps its time,
+// through a failed send too; the next check, up or down, moves it.
+func TestResultsReporter_SendsTheTimeOfTheCheck(t *testing.T) {
+	const id, ip = "probe-time-dev", "10.0.9.1"
+	db := newTestDB(t)
+	if err := db.Create(&models.Device{ID: id, Hostname: "r1", IPAddress: ip, DeviceType: "router"}).Error; err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	reg := metrics.NewRegistry()
+	t.Cleanup(func() { reg.ForgetDevice(id) })
+	src := metrics.NewLocalQuerier(reg)
+	client := &stubResultsClient{}
+	reporter := &resultsReporter{client: client, db: db, src: src, proxyName: "proxy", maxBuffer: maxBufferedResults}
+
+	sent := func() thothos.MonitoringResult {
+		t.Helper()
+		reporter.reportOnce()
+		if len(client.lastResults) != 1 {
+			t.Fatalf("sent %d results, want 1", len(client.lastResults))
+		}
+		return client.lastResults[0]
+	}
+
+	reg.RecordDeviceStatus(id, ip, 1)
+	checked, _ := reg.StatusSampledAt(id)
+	want := checked.UTC().Format(time.RFC3339)
+
+	if got := sent().CheckedAt; got != want {
+		t.Fatalf("first report checkedAt = %q, want %q", got, want)
+	}
+	// Past the second the time is written in, so a report's own time would differ.
+	time.Sleep(1100 * time.Millisecond)
+	client.fail = true
+	if got := sent().CheckedAt; got != want {
+		t.Errorf("a report of the same check moved checkedAt to %q, want %q", got, want)
+	}
+	client.fail = false
+	if got := sent().CheckedAt; got != want {
+		t.Errorf("the resend after a failure moved checkedAt to %q, want %q", got, want)
+	}
+
+	reg.RecordDeviceStatus(id, ip, 0)
+	down := sent()
+	if down.Status != "down" || down.CheckedAt <= want {
+		t.Errorf("a new check was sent as %s at %q, want down and later than %q", down.Status, down.CheckedAt, want)
+	}
+}
+
+// TestCollectDeviceResults_SaysHowOftenTheDeviceIsChecked covers the interval ThothOS
+// needs to tell a slowly checked device from one nobody checks any more.
+func TestCollectDeviceResults_SaysHowOftenTheDeviceIsChecked(t *testing.T) {
+	db := newTestDB(t)
+	for _, d := range []models.Device{
+		{ID: "each-cycle", Hostname: "a", IPAddress: "10.0.8.1", ICMPInterval: 60},
+		{ID: "own-hour", Hostname: "b", IPAddress: "10.0.8.2", ICMPInterval: 3600},
+	} {
+		if err := db.Create(&d).Error; err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	collector, _ := withLiveCollectors(t)
+	src := stubSource{status: map[string]float64{"each-cycle": 1, "own-hour": 1}}
+
+	for _, tc := range []struct {
+		cycle time.Duration
+		want  map[string]int
+	}{
+		{time.Minute, map[string]int{"a": 60, "b": 3630}},
+		{2 * time.Hour, map[string]int{"a": 7200, "b": 7200}},
+	} {
+		collector.SetInterval(tc.cycle)
+		for _, r := range collectDeviceResults(db, src) {
+			if r.PollIntervalSeconds != tc.want[r.DeviceName] {
+				t.Errorf("cycle %s, device %s: pollIntervalSeconds = %d, want %d", tc.cycle, r.DeviceName, r.PollIntervalSeconds, tc.want[r.DeviceName])
+			}
+		}
 	}
 }
 
@@ -183,7 +278,7 @@ func TestResultsReporter_NoSampledDevicesSkipsSend(t *testing.T) {
 	client := &stubResultsClient{}
 	reporter := &resultsReporter{client: client, db: db, src: stubSource{}, proxyName: "proxy", maxBuffer: maxBufferedResults}
 
-	reporter.reportOnce(time.Now())
+	reporter.reportOnce()
 	if client.calls != 0 {
 		t.Fatalf("client should not be called with no sampled devices; calls = %d", client.calls)
 	}

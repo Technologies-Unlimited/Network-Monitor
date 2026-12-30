@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"time"
 
 	dto "github.com/prometheus/client_model/go"
 )
@@ -43,6 +44,16 @@ func (q *LocalQuerier) DeviceStatus(deviceID, ipAddress string) (float64, error)
 		return 0, ErrNoSample
 	}
 	return gaugeValue(q.reg.DeviceStatus.WithLabelValues(deviceID, ipAddress, ""))
+}
+
+// StatusSampledAt returns when the status DeviceStatus reports was measured.
+// Returns ErrNoSample if the device has never been polled.
+func (q *LocalQuerier) StatusSampledAt(deviceID string) (time.Time, error) {
+	at, ok := q.reg.StatusSampledAt(deviceID)
+	if !ok {
+		return time.Time{}, ErrNoSample
+	}
+	return at, nil
 }
 
 // PacketLoss returns the most recent ICMP packet-loss percentage (0-100) for a

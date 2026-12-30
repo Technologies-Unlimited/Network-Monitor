@@ -179,6 +179,20 @@ func (c *Collector) deviceIntervalLocked(device *models.Device) time.Duration {
 	return c.interval
 }
 
+// PollGap returns the longest time that can pass between two polls of a device
+// whose own interval is deviceInterval seconds (0 = none). A device is polled on
+// the collector's cadence, so one that asks for more is still polled no faster
+// than that, and one that asks for less waits for the first cycle after it is due
+// (see devicesDue, whose half-cycle slack this rounds up).
+func (c *Collector) PollGap(deviceInterval int) time.Duration {
+	base := c.GetInterval()
+	own := time.Duration(deviceInterval) * time.Second
+	if own <= base {
+		return base
+	}
+	return own + base/2
+}
+
 // devicesDue returns the devices that are due for polling at time now and stamps
 // their lastPolled to now. A device is due when it has never been polled or when
 // at least its effective interval (per-device ICMPInterval, else the collector
