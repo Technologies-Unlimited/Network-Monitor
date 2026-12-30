@@ -109,8 +109,10 @@ func TestReportMonitoringResults_WireShape(t *testing.T) {
 	assertField(t, elem, "deviceType", "router")
 	assertField(t, elem, "status", "up")
 	assertField(t, elem, "checkedAt", "2026-07-10T00:00:00Z")
-	assertField(t, elem, "pollIntervalSeconds", 60.0)
 	// JSON numbers decode to float64.
+	if got := elem["pollIntervalSeconds"]; got != 60.0 {
+		t.Errorf("pollIntervalSeconds = %v, want 60", got)
+	}
 	if elem["latencyMs"] != 12.5 {
 		t.Errorf("latencyMs = %v, want 12.5", elem["latencyMs"])
 	}
