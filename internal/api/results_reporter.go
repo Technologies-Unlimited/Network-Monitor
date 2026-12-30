@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +25,27 @@ var resultsReportInterval = 30 * time.Second
 // many results, the OLDEST entries are dropped. ~10k is far above any realistic
 // single-proxy device count, so it only ever trims during a long outage.
 const maxBufferedResults = 10000
+
+// minCheckAge and maxCheckAge bound how old a device's last check may be for the
+// device to still be reported (see checkTooOld). ThothOS stops trusting an "up"
+// after 15 minutes at the earliest and one day at the latest; both bounds stay
+// below that, so a device ThothOS has set to unknown is never reported up again
+// from the same old check.
+const (
+	minCheckAge = 5 * time.Minute
+	maxCheckAge = 23 * time.Hour
+)
+
+// checkTooOld reports whether the check behind a result no longer says how the
+// device is now: two polls are missing. ThothOS waits for three.
+func checkTooOld(res thothos.MonitoringResult) bool {
+	checkedAt, err := time.Parse(time.RFC3339, res.CheckedAt)
+	if err != nil {
+		return true
+	}
+	pollGap := time.Duration(res.PollIntervalSeconds) * time.Second
+	return time.Since(checkedAt) > min(max(2*pollGap, minCheckAge), maxCheckAge)
+}
 
 // DeviceSampleSource is the subset of the metrics querier the results reporter
 // needs to read a device's latest ICMP sample. It is an interface (not the
@@ -122,6 +144,9 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 func (r *resultsReporter) reportOnce() {
 	snapshot := collectDeviceResults(r.db, r.src)
 	r.enqueue(snapshot)
+	// A device whose checks stopped is left out, like one that was never polled, and
+	// ThothOS then sets it to unknown. That goes for a carried result as well.
+	r.pending = slices.DeleteFunc(r.pending, checkTooOld)
 
 	if len(r.pending) == 0 {
 		return

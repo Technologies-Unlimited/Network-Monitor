@@ -27,7 +27,7 @@ type stubSource struct {
 	checkedAt map[string]time.Time
 }
 
-var stubCheckedAt = time.Date(2026, 7, 10, 0, 0, 0, 0, time.UTC)
+var stubCheckedAt = time.Now()
 
 func (s stubSource) DeviceStatus(id, _ string) (float64, error) {
 	if v, ok := s.status[id]; ok {
@@ -132,7 +132,7 @@ func TestCollectDeviceResults(t *testing.T) {
 	if up.DeviceType != "router" {
 		t.Errorf("up device type = %q, want router", up.DeviceType)
 	}
-	if up.CheckedAt != "2026-07-10T00:00:00Z" {
+	if up.CheckedAt != stubCheckedAt.UTC().Format(time.RFC3339) {
 		t.Errorf("checkedAt = %q, want the time the device was checked", up.CheckedAt)
 	}
 
@@ -264,6 +264,46 @@ func TestCollectDeviceResults_SaysHowOftenTheDeviceIsChecked(t *testing.T) {
 				t.Errorf("cycle %s, device %s: pollIntervalSeconds = %d, want %d", tc.cycle, r.DeviceName, r.PollIntervalSeconds, tc.want[r.DeviceName])
 			}
 		}
+	}
+}
+
+// TestResultsReporter_LeavesOutADeviceWhoseChecksStopped covers the devices
+// ThothOS must be allowed to call unknown: reporting their last "up" again would
+// bring them back from the same old check.
+func TestResultsReporter_LeavesOutADeviceWhoseChecksStopped(t *testing.T) {
+	collector, _ := withLiveCollectors(t)
+	collector.SetInterval(time.Minute)
+	const hour, day = 3600, 24 * 3600
+
+	for name, tc := range map[string]struct {
+		interval int
+		age      time.Duration
+		sent     bool
+	}{
+		"every minute, between two reports": {60, 50 * time.Second, true},
+		"every minute, a slow cycle":        {60, 4 * time.Minute, true},
+		"every minute, stopped":             {60, 6 * time.Minute, false},
+		"hourly, between two checks":        {hour, 59 * time.Minute, true},
+		"hourly, stopped":                   {hour, 2*time.Hour + 2*time.Minute, false},
+		"daily, before ThothOS gives up":    {day, 22 * time.Hour, true},
+		"daily, before the next check":      {day, 23*time.Hour + time.Minute, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := newTestDB(t)
+			if err := db.Create(&models.Device{ID: "d", Hostname: "d", IPAddress: "10.0.7.1", ICMPInterval: tc.interval}).Error; err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+			src := stubSource{
+				status:    map[string]float64{"d": 1},
+				checkedAt: map[string]time.Time{"d": time.Now().Add(-tc.age)},
+			}
+			client := &stubResultsClient{}
+			reporter := &resultsReporter{client: client, db: db, src: src, proxyName: "proxy", maxBuffer: maxBufferedResults}
+			reporter.reportOnce()
+			if sent := client.calls == 1; sent != tc.sent {
+				t.Errorf("last checked %s ago: sent = %t, want %t", tc.age, sent, tc.sent)
+			}
+		})
 	}
 }
 
