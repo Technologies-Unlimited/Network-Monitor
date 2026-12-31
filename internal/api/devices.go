@@ -253,6 +253,10 @@ func updateDevice(srv *server.Server) gin.HandlerFunc {
 			return
 		}
 		thothosID := device.ThothOSID
+		if device.OwnSettings != "" {
+			// Made here, and changed here while ThothOS has no say: this is how it is set now.
+			device.ThothOSID, device.OwnSettings, thothosID = "", "", ""
+		}
 
 		// htmx / browser form submission.
 		if !isJSONRequest(c) {

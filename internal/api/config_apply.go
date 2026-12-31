@@ -335,20 +335,25 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 	if err := tx.Order("created_at").Find(&local).Error; err != nil {
 		return err
 	}
+	var known []string // the templates that a device can have
+	if err := tx.Model(&models.SNMPTemplate{}).Pluck("id", &known).Error; err != nil {
+		return err
+	}
 	watched := make(map[string]bool, len(config.Devices))
 	for _, up := range config.Devices {
 		watched[up.ID] = true
 	}
 	owned := make(map[string]*models.Device)
 	// The row that a device new to this monitor continues: the first one at its address that
-	// was made here, or whose own entry in ThothOS is gone.
+	// was made here, or whose own entry with this company in ThothOS is gone.
 	byAddress := make(map[string]*models.Device)
 	for i := range local {
 		row, address := &local[i], deviceevents.Canonical(local[i].IPAddress)
 		if row.ThothOSID != "" {
 			owned[row.ThothOSID] = row
 		}
-		if !watched[row.ThothOSID] && byAddress[address] == nil {
+		ours := row.ThothOSID == "" || row.OwnSettings != "" || row.CompanyID == companyID
+		if ours && !watched[row.ThothOSID] && byAddress[address] == nil {
 			byAddress[address] = row
 		}
 	}
@@ -374,9 +379,12 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 			}
 			counted = &res.DevicesAdded
 		}
-		before := followedOf(row)
-		followDevice(row, companyID, up, templates, config)
-		if followedOf(row) == before {
+		before, created := followedOf(row), counted == &res.DevicesAdded
+		if created {
+			row.ICMPEnabled = false
+		}
+		followDevice(row, companyID, up, templates, known, config)
+		if !created && followedOf(row) == before {
 			continue
 		}
 		*counted++
@@ -391,10 +399,17 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 		return nil
 	}
 	for _, gone := range owned {
-		if own := ownSettingsOf(gone); own != nil {
+		if own := ownSettingsOf(gone, known); own != nil {
 			own.ping(gone)
 			own.snmp(gone)
-			gone.Hostname, gone.IPAddress = own.Hostname, own.IPAddress
+			gone.Hostname = own.Hostname
+			var taken int64 // by a device that ThothOS has at its old address now
+			if err := tx.Model(&models.Device{}).Where("ip_address = ? AND id <> ?", own.IPAddress, gone.ID).Count(&taken).Error; err != nil {
+				return err
+			}
+			if taken == 0 {
+				gone.IPAddress = own.IPAddress
+			}
 			gone.ThothOSID, gone.OwnSettings = "", ""
 			normalizeDeviceStatus(gone)
 			if err := tx.Model(gone).Select(followedColumns).Updates(gone).Error; err != nil {
@@ -435,14 +450,18 @@ func keepOwnSettings(d *models.Device) {
 	}
 }
 
-// ownSettingsOf returns nil for a device that came from ThothOS.
-func ownSettingsOf(d *models.Device) *ownSettings {
+// ownSettingsOf returns nil for a device that came from ThothOS. A template that is no
+// longer among the known ones, because ThothOS deleted it, is left out.
+func ownSettingsOf(d *models.Device, known []string) *ownSettings {
 	if d.OwnSettings == "" {
 		return nil
 	}
 	own := &ownSettings{Hostname: d.Hostname, IPAddress: d.IPAddress}
 	if err := json.Unmarshal([]byte(d.OwnSettings), own); err != nil {
 		log.Error().Err(err).Str("device", d.Hostname).Msg("What was set here for a device can't be read")
+	}
+	if own.SNMPTemplateID != nil && !slices.Contains(known, *own.SNMPTemplateID) {
+		own.SNMPEnabled, own.SNMPTemplateID = false, nil
 	}
 	return own
 }
@@ -479,9 +498,9 @@ func followedOf(d *models.Device) followed {
 
 // followDevice sets what ThothOS says about a device. What it leaves out is off, or as it
 // was set on this monitor for a device that was made here.
-func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice, templates map[string]*models.SNMPTemplate, config *thothos.MonitorConfig) {
+func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice, templates map[string]*models.SNMPTemplate, known []string, config *thothos.MonitorConfig) {
 	row.CompanyID, row.ThothOSID, row.Hostname, row.IPAddress = companyID, up.ID, up.Name, up.Address
-	own := ownSettingsOf(row)
+	own := ownSettingsOf(row, known)
 	switch {
 	case config.Lacks("icmp"):
 	case up.Ping != nil:

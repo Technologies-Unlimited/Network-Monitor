@@ -424,6 +424,69 @@ func TestTakenOverDeviceKeepsItsOwnSettings(t *testing.T) {
 	}
 }
 
+// TestOwnSettingsThatNoLongerFit: the template a device made here had, or its address, can
+// be gone when ThothOS lets the device go. That must not stop the pull.
+func TestOwnSettingsThatNoLongerFit(t *testing.T) {
+	withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	all := fake.config["devices"].([]any)
+	fake.set([]any{}, "devices")
+	mustSync(t, db, client)
+	var pulled models.SNMPTemplate
+	db.First(&pulled, "thoth_os_id = ?", "t2")
+	mine := models.Device{Hostname: "Mine", IPAddress: "10.0.0.1", CompanyID: "c1", SNMPEnabled: true, SNMPTemplateID: &pulled.ID}
+	if err := db.Create(&mine).Error; err != nil {
+		t.Fatal(err)
+	}
+	fake.set(all, "devices")
+	mustSync(t, db, client)
+
+	// Its entry moves, another one gets the old address, and the template goes.
+	fake.set("10.0.0.9", "devices", "d-switch", "address")
+	fake.set("10.0.0.1", "devices", "d-router", "address")
+	fake.set(nil, "devices", "d-switch", "snmp")
+	fake.set([]any{}, "snmpv2Templates")
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.9"); sw.ID != mine.ID || sw.SNMPEnabled || sw.SNMPTemplateID != nil {
+		t.Errorf("moved: %+v", sw)
+	}
+	fake.set([]any{all[1]}, "devices")
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.9"); sw.ID != mine.ID || sw.Hostname != "Mine" || sw.ThothOSID != "" {
+		t.Errorf("let go: %+v", sw)
+	}
+}
+
+// TestKeyWithoutPingSettingsPingsNothingNew: a device is not pinged because nothing was said.
+func TestKeyWithoutPingSettingsPingsNothingNew(t *testing.T) {
+	icmpC, snmpC := withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	fake.set(nil, "devices", "d-switch", "ping")
+	fake.set([]any{"icmp"}, "missing")
+	mustSync(t, db, client)
+	if deviceAt(t, db, "10.0.0.1").ICMPEnabled || icmpC.GetDeviceCount() != 0 || snmpC.GetDeviceCount() != 2 {
+		t.Errorf("%d devices pinged", icmpC.GetDeviceCount())
+	}
+}
+
+// TestAnotherCompanysDeviceIsNotContinued: with another company the same private address is
+// another device.
+func TestAnotherCompanysDeviceIsNotContinued(t *testing.T) {
+	withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	theirs := models.Device{Hostname: "Theirs", IPAddress: "10.0.0.1", CompanyID: "c0", ThothOSID: "d-theirs", Location: "Vault"}
+	if err := db.Create(&theirs).Error; err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.1"); sw.ID == theirs.ID || sw.Location != "" {
+		t.Errorf("switch = %+v", sw)
+	}
+}
+
 // TestOIDChangesReachTheLivePoller, also through a template that was made here.
 func TestOIDChangesReachTheLivePoller(t *testing.T) {
 	_, snmpC := withLiveCollectors(t)
@@ -916,6 +979,16 @@ func TestThothOSRowsAreChangedInThothOS(t *testing.T) {
 	}
 	if deviceAt(t, db, "10.0.0.2").SNMPTemplate.HasLogin() {
 		t.Error("a disconnected monitor keeps no login from ThothOS")
+	}
+	own := models.Device{Hostname: "Mine", IPAddress: "10.0.0.5", CompanyID: "c1", ThothOSID: "d-x", OwnSettings: `{"Hostname":"Before"}`}
+	if err := db.Create(&own).Error; err != nil {
+		t.Fatal(err)
+	}
+	if w, _ := doJSON(t, router, "PUT", "/api/v1/devices/"+own.ID, map[string]any{"Hostname": "Edited"}); w.Code != 200 {
+		t.Errorf("edit after disconnecting = %d", w.Code)
+	}
+	if got := deviceAt(t, db, "10.0.0.5"); got.Hostname != "Edited" || got.OwnSettings != "" || got.ThothOSID != "" {
+		t.Errorf("edited here: %+v", got)
 	}
 	if w, _ := doJSON(t, router, "DELETE", "/api/v1/devices/"+sw.ID, nil); w.Code != 200 {
 		t.Errorf("delete after disconnecting = %d", w.Code)
