@@ -253,9 +253,3 @@ func envelope(s string) (payload []byte, sealed bool) {
 	payload, err := base64.StdEncoding.DecodeString(encoded)
 	return payload, err == nil && len(payload) > nonceAndTag
 }
-
-// CryptoKeyConfigured reports whether a field-encryption key is set.
-func CryptoKeyConfigured() bool {
-	keys, _ := loadFieldCrypto()
-	return len(keys) > 0
-}

@@ -21,11 +21,11 @@ Network Monitor supports two operating modes:
 When connected to ThothOS (technologiesunlimited.net), Network Monitor operates as a distributed proxy:
 
 - **Multi-tenant support** - Each company has isolated data and configuration
-- **Centralized management** - SNMP templates, ICMP templates, and IPAM data pulled from ThothOS
-- **Pull-based config sync** - The proxy re-pulls templates, OIDs, and IPAM data on a jittered 60-120s ticker and **applies** them to the live SQLite store and the running collectors (no webhook receiver; the proxy keeps a persisted local copy so it keeps polling during a ThothOS outage)
+- **Centralized management** - Devices, SNMP logins and templates, OIDs, ping targets, limits and IPAM data live in ThothOS
+- **One pull, then only on a change** - The proxy takes its whole configuration in one go, keeps it in its own database and takes it again only when ThothOS says that something changed. A replacement gets everything back by signing in. See [Configuration From ThothOS](#configuration-from-thothos)
 - **Results reported up to ThothOS** - The proxy batches each device's latest status (up/down), latency, and packet loss and posts them to ThothOS every 30s, so a down device on the buyer's LAN is visible in the dashboard
 - **Device alerts, one message per change** - The proxy decides itself when a device went down, came back, keeps going up and down, or crossed a limit, and sends ThothOS one short message for it. See [Device Alerts](#device-alerts)
-- **OID sync (bidirectional)** - Push-up: OIDs created/edited/deleted locally are pushed to ThothOS (user-action driven). Down-sync: on the config pull ticker the proxy reconciles ThothOS-owned OIDs into its local store — creating new ones, adopting oid-string matches, updating changed fields, and deleting local rows whose upstream OID was removed. Locally-created OIDs (never pushed) are left untouched, and a failed pull deletes nothing (so a control-plane blip can't wipe the local table)
+- **OIDs both ways** - An OID that comes from ThothOS and is changed or deleted here is changed in ThothOS first. OIDs made here stay here when ThothOS does not have them
 - **User authentication** - Login through ThothOS with MFA support
 
 ```
@@ -45,7 +45,7 @@ When connected to ThothOS (technologiesunlimited.net), Network Monitor operates 
 │  ├── Local SQLite store (applied config, persisted)         │
 │  ├── Real-time polling (SNMP/ICMP)                         │
 │  ├── Distributed nodes via gRPC                            │
-│  ├── 60-120s config pull + apply ticker                     │
+│  ├── Config pull, only when its version changed             │
 │  ├── 30s results reporter (status/latency/loss up)          │
 │  └── Device event sender (one message per change)           │
 └─────────────────────────────────────────────────────────────┘
@@ -260,11 +260,9 @@ When connected to ThothOS, the following data is synchronized:
 
 | Data Type | Direction | Cadence | Description |
 |-----------|-----------|---------|-------------|
-| **SNMP Templates** | ThothOS → Local | 60-120s pull + apply | SNMPv2/v3 polling templates, applied to the live collectors |
-| **ICMP Templates** | ThothOS → Local | 60-120s pull + apply | Ping monitoring templates, applied to the live collectors |
-| **IPAM Data** | ThothOS → Local | 60-120s pull | Supernets, subnets, pools, VLANs, IPs (offset-paginated, 1000/page — no silent truncation) |
-| **OIDs** | Bidirectional | push-up on create/edit; down-sync on the 60-120s pull | SNMP object identifiers. Push-up: local create/edit/delete → ThothOS (user-driven). Down-sync: ThothOS → proxy create/adopt/update/delete (upstream deletes reap ThothOS-owned local rows; locally-created rows are preserved) |
-| **Heartbeat** | Local → ThothOS | ~60s | Liveness + device/node counts (`proxyHeartbeat`) |
+| **Configuration** | ThothOS → Local | At the first connection, then only when its version changed | Devices, SNMP logins and templates, OIDs, ping templates and targets, limits, supernets, subnets, pools, VLANs and IP addresses, in one answer (`pullMonitorConfig`) |
+| **OIDs** | Local → ThothOS | When one is created, edited or deleted here | A change to an OID that ThothOS owns must succeed there first |
+| **Heartbeat** | Local → ThothOS | ~60s | Liveness, device/node counts and the version of the configuration held; the answer names the current version (`proxyHeartbeat`) |
 | **Monitoring Results** | Local → ThothOS | 30s batch | Per-device up/down status, latency, and packet loss (`reportMonitoringResults`); companyId is injected server-side from the API key |
 | **Device Events** | Local → ThothOS | As they happen | One message per change that lasted (`reportDeviceEvents`), kept in SQLite until ThothOS has it |
 
@@ -281,7 +279,16 @@ Each message has its own ID and a number that only grows for its device, and is 
 
 The 30 second report says `eventsVersion`, so ThothOS raises no alert from it as well. A ThothOS from before device events ignores that field, does not know `reportDeviceEvents`, and alerts from the report as it always did.
 
-Config transfer is pull-based on a jittered 60-120s ticker (the previous webhook-push receiver was removed). Each pull **applies** the fetched config to the local SQLite store and the running collectors, and the persisted copy lets the proxy keep polling during a ThothOS outage. A proxy that starts while ThothOS cannot be reached runs standalone and connects by itself once it can.
+### Configuration From ThothOS
+
+- **All or nothing**: the configuration is stored in one transaction together with its version. A pull that fails halfway changes nothing, and unchanged settings are neither sent nor written again.
+- **ThothOS owns its rows**: what is changed or deleted there changes or goes here. Its devices and templates cannot be edited here. What was made here stays; a device made here at an address that ThothOS watches is taken over for as long as ThothOS watches it.
+- **Each device its own way**: every device is pinged and polled with its own login, OIDs, times and limits.
+- **ThothOS away**: the proxy carries on with its copy, also after a restart, and the pages say how old the copy is.
+- **SNMP logins** come only to a proxy that was signed in with email, phone and authenticator code, only over HTTPS (or to this same computer), and are shown nowhere. A proxy connected with an API key, or before this existed, gets everything but the logins: sign in once to receive them.
+- **Key switched off, or disconnected**: the logins from ThothOS are deleted here; pings go on. A key that merely ran out loses nothing, and the proxy asks for a new sign-in.
+
+A ThothOS from before `pullMonitorConfig` cannot send its configuration to this version: the proxy goes on with what it has until ThothOS is updated.
 
 ### API Key Permissions
 
@@ -291,7 +298,8 @@ ThothOS API keys support fine-grained permissions:
 - `snmp:read/write` - SNMP template and OID management
 - `icmp:read/write` - ICMP template management
 - `ipam:read/write` - IP address management
-- `config:read/write` - Configuration synchronization (pull)
+- `config:read/write` - The configuration pull
+- `config:secrets` - SNMP logins within that pull; given only by signing in on the proxy
 - `metrics:write` - Reporting monitoring results up to ThothOS
 
 ## Distributed Bandwidth Testing
@@ -366,6 +374,11 @@ All configuration is managed through the **Settings** page at `http://localhost:
 - **Proxy Name** - A friendly name for this proxy instance (optional, defaults to hostname)
 - **Test Connection** - Validate your API key before connecting
 - **Connect/Disconnect** - Enable or disable ThothOS integration
+
+#### Stored Logins
+SNMP logins and the ThothOS API key are encrypted in the database, always. The key is made on the first start and kept beside the database (`<database>.key`), readable only by the account that runs the server. Back it up apart from the database: the two together open the logins. If it is lost, sign in to ThothOS again and the logins from there come back; those typed here must be typed again.
+
+To use a key of your own instead, set `NETWORK_MONITOR_SECRET_KEY`; stored logins are moved to it on the next start.
 
 #### Device Alerts
 - **Waiting time** - How long a device must stay down, or up, before ThothOS is told (default 60 seconds)
@@ -479,6 +492,7 @@ Uses SQLite with GORM ORM. Key tables:
 | `device_events` | Messages about device changes that wait for ThothOS |
 | `device_event_states` | What each device was last told to be, so a restart tells nothing twice |
 | `proxy_configs` | ThothOS proxy registration data |
+| `thothos_copy` | The configuration from ThothOS, without logins, with its version and age |
 
 ## Cross-Platform Builds
 

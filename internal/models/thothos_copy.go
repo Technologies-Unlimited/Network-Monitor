@@ -17,9 +17,8 @@ type ThothOSCopy struct {
 	// it is still the current one.
 	TakenAt     time.Time
 	ConfirmedAt time.Time
-	// The key it was pulled with and when that runs out, nil for never. A key refused
+	// KeyExpiresAt is when the key it was pulled with runs out, nil for never. One refused
 	// before then was switched off.
-	APIKeyID     string
 	KeyExpiresAt *time.Time
 	// LoginsDeletedAt is set when the key was switched off or the monitor disconnected.
 	LoginsDeletedAt *time.Time
