@@ -1,6 +1,7 @@
 package database
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -140,4 +141,29 @@ func TestKeyOfOnesOwn(t *testing.T) {
 	look("which now stands alone", true, "abc")
 	t.Setenv(models.NETWORK_MONITOR_SECRET_KEY_ENV, "another one")
 	look("with one that opens nothing", false, "")
+
+	// Signed in again. One typed here that no key opens is lost, and takes nothing with it.
+	db = start(t)
+	if err := db.Model(&models.SNMPTemplate{}).Where("id = ?", template.ID).Update("thoth_os_id", "").Error; err != nil {
+		t.Fatal(err)
+	}
+	lost := "v1:" + base64.StdEncoding.EncodeToString(make([]byte, 60))
+	if err := db.Table("snmp_templates").Where("id = ?", template.ID).Update("community", lost).Error; err != nil {
+		t.Fatal(err)
+	}
+	again := models.SNMPTemplate{CompanyID: "c1", ThothOSID: "t3", Name: "again", Version: "v2c", Community: "the-string"}
+	if err := db.Create(&again).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&models.ThothOSCopy{}).Where("id = 1").Update("version", "def").Error; err != nil {
+		t.Fatal(err)
+	}
+	stop(t, db)
+	db = start(t)
+	defer stop(t, db)
+	var kept models.SNMPTemplate
+	var copied models.ThothOSCopy
+	if db.First(&kept, "id = ?", again.ID).Error != nil || db.First(&copied).Error != nil || kept.Community != "the-string" || copied.Version != "def" {
+		t.Errorf("version %q, login readable %v", copied.Version, kept.Community == "the-string")
+	}
 }

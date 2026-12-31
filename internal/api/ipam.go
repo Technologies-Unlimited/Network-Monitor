@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
@@ -38,8 +39,11 @@ func getThothOSClient(srv *server.Server) (*thothos.Client, error) {
 
 	// Fall back to legacy ProxyConfig
 	savedConfig, err := LoadConfigOnStartup(srv.DB)
-	if err != nil || savedConfig == nil {
+	if err != nil {
 		return nil, err
+	}
+	if savedConfig == nil {
+		return nil, errors.New("this monitor has no ThothOS sign-in")
 	}
 
 	client := thothos.NewClient(savedConfig.ThothOSURL, savedConfig.APIKey)

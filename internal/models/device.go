@@ -42,10 +42,10 @@ type Device struct {
 	SNMPTemplate   *SNMPTemplate `gorm:"foreignKey:SNMPTemplateID"`
 
 	// What ThothOS says about this device (ThothOS#8558). ThothOSID is empty for a device
-	// made on this monitor. Adopted is one of those that ThothOS came to watch at the same
-	// address: it stays when ThothOS lets it go.
-	ThothOSID string `gorm:"index"`
-	Adopted   bool   `gorm:"default:false"`
+	// made on this monitor. OwnSettings are kept for one of those that ThothOS came to watch
+	// at the same address: what was set here, as JSON, for when ThothOS lets it go.
+	ThothOSID   string `gorm:"index"`
+	OwnSettings string `json:"-"`
 	// Its own times and limit, 0 for the monitor's.
 	PingTimeout  int     `gorm:"default:0"` // seconds to wait for one answer
 	PingCount    int     `gorm:"default:0"` // packets of one ping

@@ -173,6 +173,12 @@ func (c *Client) ValidateAPIKey() (*ApiKeyValidationResponse, error) {
 	return &result, nil
 }
 
+// CheckKey asks ThothOS about this client's key and leaves what the client knows alone:
+// it may be at work, for a proxy that the answer need not name.
+func (c *Client) CheckKey() (*ApiKeyValidationResponse, error) {
+	return (&Client{baseURL: c.baseURL, apiKey: c.apiKey, httpClient: c.httpClient}).ValidateAPIKey()
+}
+
 // GetCompanyID returns the cached company ID
 func (c *Client) GetCompanyID() string {
 	return c.companyID

@@ -352,7 +352,7 @@ func TestRowsFollowThothOS(t *testing.T) {
 
 	res := mustSync(t, db, client)
 	sw := deviceAt(t, db, "10.0.0.1")
-	if res.DevicesAdded != 1 || res.DevicesUpdated != 1 || sw.ID != mine[0].ID || !sw.Adopted || sw.Hostname != "Switch" || sw.Location != "Rack 4" {
+	if res.DevicesAdded != 1 || res.DevicesUpdated != 1 || sw.ID != mine[0].ID || sw.OwnSettings == "" || sw.Hostname != "Switch" || sw.Location != "Rack 4" {
 		t.Fatalf("the device made here must be taken over, not doubled: %+v, %+v", res, sw)
 	}
 
@@ -366,7 +366,8 @@ func TestRowsFollowThothOS(t *testing.T) {
 		t.Errorf("result = %+v", res)
 	}
 	sw = deviceAt(t, db, "10.0.0.1")
-	if sw.Adopted || sw.ThothOSID != "" || sw.PingCount != 0 || sw.LossLimit != 0 || sw.SNMPTemplateID != nil {
+	if sw.OwnSettings != "" || sw.ThothOSID != "" || sw.PingCount != 0 || sw.LossLimit != 0 || sw.SNMPTemplateID != nil ||
+		sw.SNMPEnabled || sw.Hostname != "Old name" || sw.ICMPInterval != 60 {
 		t.Errorf("the device made here must be let go: %+v", sw)
 	}
 	if printer := deviceAt(t, db, "10.0.0.77"); printer.SNMPTemplate.Community != "local-string" || printer.Hostname != "Printer" {
@@ -380,6 +381,87 @@ func TestRowsFollowThothOS(t *testing.T) {
 	}
 	if icmpC.GetDeviceCount() != 2 || snmpC.GetDeviceCount() != 1 {
 		t.Errorf("live collectors: %d pinged, %d over SNMP", icmpC.GetDeviceCount(), snmpC.GetDeviceCount())
+	}
+}
+
+// TestTakenOverDeviceKeepsItsOwnSettings: what ThothOS turns off, or never says, is as it
+// was set here, and an entry that is made anew there goes on with the same device.
+func TestTakenOverDeviceKeepsItsOwnSettings(t *testing.T) {
+	icmpC, snmpC := withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	mine := models.Device{Hostname: "Mine", IPAddress: "10.0.0.1", CompanyID: "c1", ICMPInterval: 300}
+	if err := db.Create(&mine).Error; err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.1"); !sw.SNMPEnabled || sw.ICMPInterval != 30 {
+		t.Fatalf("switch = %+v", sw)
+	}
+	fake.set(nil, "devices", "d-switch", "snmp")
+	fake.set(nil, "devices", "d-switch", "ping")
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.1"); sw.SNMPEnabled || sw.SNMPTemplateID != nil || !sw.ICMPEnabled || sw.ICMPInterval != 300 || sw.Hostname != "Switch" {
+		t.Errorf("turned off in ThothOS: %+v", sw)
+	}
+	if snmpC.GetDeviceCount() != 1 { // the router
+		t.Errorf("%d devices over SNMP", snmpC.GetDeviceCount())
+	}
+
+	fake.set("d-new", "devices", "d-switch", "id")
+	fake.set("d-router-new", "devices", "d-router", "id")
+	routerID := deviceAt(t, db, "10.0.0.2").ID
+	mustSync(t, db, client)
+	var devices []models.Device
+	db.Find(&devices)
+	if len(devices) != 2 || deviceAt(t, db, "10.0.0.1").ID != mine.ID || deviceAt(t, db, "10.0.0.2").ID != routerID || icmpC.GetDeviceCount() != 1 {
+		t.Errorf("%d devices, want the same two", len(devices))
+	}
+	fake.set([]any{}, "devices")
+	mustSync(t, db, client)
+	if sw := deviceAt(t, db, "10.0.0.1"); sw.Hostname != "Mine" || sw.ThothOSID != "" || sw.OwnSettings != "" {
+		t.Errorf("let go: %+v", sw)
+	}
+}
+
+// TestOIDChangesReachTheLivePoller, also through a template that was made here.
+func TestOIDChangesReachTheLivePoller(t *testing.T) {
+	_, snmpC := withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	mustSync(t, db, client)
+	var oid models.OID
+	db.First(&oid, "thoth_os_id = ?", "oid-1")
+	local := models.SNMPTemplate{CompanyID: "c1", Name: "typed here", Version: "v2c", Community: "local-string", OIDs: []models.OID{oid}}
+	if err := db.Create(&local).Error; err != nil {
+		t.Fatal(err)
+	}
+	printer := models.Device{Hostname: "Printer", IPAddress: "10.0.0.77", CompanyID: "c1", SNMPEnabled: true, SNMPTemplateID: &local.ID}
+	if err := db.Create(&printer).Error; err != nil {
+		t.Fatal(err)
+	}
+	wireDeviceIntoCollectors(db, &printer)
+
+	asked := func(id string) (all []string) {
+		for _, oid := range snmpC.DeviceTemplate(id).OIDs {
+			all = append(all, oid.OID)
+		}
+		slices.Sort(all)
+		return all
+	}
+	sw := deviceAt(t, db, "10.0.0.1")
+	fake.set("1.3.6.1.2.1.1.5.0", "oids", "oid-1", "oid")
+	mustSync(t, db, client)
+	if got := asked(sw.ID); !slices.Contains(got, "1.3.6.1.2.1.1.5.0") || len(got) != 2 {
+		t.Errorf("the switch is asked for %v", got)
+	}
+	if got := asked(printer.ID); !slices.Equal(got, []string{"1.3.6.1.2.1.1.5.0"}) {
+		t.Errorf("the printer is asked for %v", got)
+	}
+	fake.set([]any{fake.config["oids"].([]any)[1]}, "oids")
+	mustSync(t, db, client)
+	if got := asked(sw.ID); len(got) != 1 || len(asked(printer.ID)) != 0 {
+		t.Errorf("a deleted OID is still asked for: %v, %v", got, asked(printer.ID))
 	}
 }
 
@@ -438,7 +520,7 @@ func TestHalfAPullChangesNothing(t *testing.T) {
 func TestSettingsReachDeviceEvents(t *testing.T) {
 	withLiveCollectors(t)
 	fake := newConfigThothOS(t)
-	fake.set(map[string]any{"latencyMs": 100, "downAfterSeconds": 1}, "devices", "d-switch", "limits")
+	fake.set(map[string]any{"latencyMs": 100, "downAfterSeconds": 0.2}, "devices", "d-switch", "limits")
 	db, client := connected(t, fake)
 	device := &models.Device{ID: "d1", Hostname: "Switch", IPAddress: "10.0.0.1"}
 
@@ -454,10 +536,10 @@ func TestSettingsReachDeviceEvents(t *testing.T) {
 				mustSync(t, db, client)
 			}
 			start()
-			for range 2 {
+			for range 3 {
 				tracker.ObserveLatency(device, 250)
 				tracker.ObserveStatus(device, true, 0)
-				time.Sleep(time.Second)
+				time.Sleep(150 * time.Millisecond)
 			}
 			var events []models.DeviceEvent
 			if err := db.Find(&events).Error; err != nil {
@@ -487,6 +569,12 @@ func TestKeyWithoutPartsLeavesThemAlone(t *testing.T) {
 	}
 	if got := deviceAt(t, db, "10.0.0.1").SNMPTemplate.Community; got != v2String {
 		t.Errorf("the login that was here is gone: %q", got)
+	}
+
+	fake.set(nil, "devices", "d-switch", "ping")
+	fake.set([]any{"icmp", "logins"}, "missing")
+	if mustSync(t, db, client); !deviceAt(t, db, "10.0.0.1").ICMPEnabled {
+		t.Error("a key that may not read the ping settings turned pings off")
 	}
 
 	for _, part := range []string{"oids", "snmpv2Templates", "snmpv3Templates", "devices"} {
@@ -558,6 +646,21 @@ func eventually(t *testing.T, what string, happened func() bool) {
 		}
 	}
 	t.Fatalf("%s never came", what)
+}
+
+// TestOneRefusalIsNotTheEnd: a refusal that ThothOS does not repeat leaves the monitor
+// connected, as the proxy it is.
+func TestOneRefusalIsNotTheEnd(t *testing.T) {
+	withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, client := connected(t, fake)
+	mustSync(t, db, client)
+	cfg := ThothOSSessionConfig{Client: client, DB: db}
+	checkRefusedKey(cfg)
+	sendHeartbeat(cfg)
+	if len(fake.heartbeat) != 1 || !deviceAt(t, db, "10.0.0.1").SNMPTemplate.HasLogin() {
+		t.Errorf("%d heartbeats after a refusal that passed", len(fake.heartbeat))
+	}
 }
 
 // TestSwitchedOffKeyTakesTheLoginsAway, and nothing else does: not an outage, and not a
@@ -697,6 +800,40 @@ func TestNoRouteShowsALogin(t *testing.T) {
 	communities, _ := body["data"].(map[string]any)["snmpv2Communities"].([]any)
 	if w.Code != 200 || len(communities) != 1 || communities[0].(map[string]any)["saved"] != true {
 		t.Errorf("the page must say that the login is saved: %v", communities)
+	}
+}
+
+// TestDeviceSentBackKeepsItsLogin: a script that reads a device, changes one field and
+// sends all of it back must not take the login, blank in every answer, from the poller.
+func TestDeviceSentBackKeepsItsLogin(t *testing.T) {
+	_, snmpC := withLiveCollectors(t)
+	fake := newConfigThothOS(t)
+	db, _ := connected(t, fake)
+	local := models.SNMPTemplate{CompanyID: "c1", Name: "typed here", Version: "v2c", Community: "local-string"}
+	if err := db.Create(&local).Error; err != nil {
+		t.Fatal(err)
+	}
+	printer := models.Device{Hostname: "Printer", IPAddress: "10.0.0.77", CompanyID: "c1", SNMPEnabled: true, SNMPTemplateID: &local.ID}
+	if err := db.Create(&printer).Error; err != nil {
+		t.Fatal(err)
+	}
+	router := gin.New()
+	RegisterRoutes(router, &server.Server{DB: db})
+	path := "/api/v1/devices/" + printer.ID
+	_, body := doJSON(t, router, "GET", path, nil)
+	device, _ := body["device"].(map[string]any)
+	if device == nil {
+		device = body
+	}
+	device["Location"] = "Hall"
+	if w, _ := doJSON(t, router, "PUT", path, device); w.Code != 200 {
+		t.Fatalf("PUT = %d %s", w.Code, w.Body)
+	}
+	if template := snmpC.DeviceTemplate(printer.ID); template == nil || template.Community != "local-string" {
+		t.Error("the poller lost the login")
+	}
+	if got := deviceAt(t, db, "10.0.0.77"); got.Location != "Hall" || got.SNMPTemplate.Community != "local-string" {
+		t.Errorf("stored: %+v", got)
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/agent/icmp"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/agent/snmp"
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/database"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"gorm.io/gorm"
 )
@@ -25,13 +26,22 @@ var (
 	liveCollectors *LiveCollectors
 )
 
-// SetCollectors wires the running collectors into the API package. Called once
-// from main.go after the collectors are constructed. Follows the same
+// SetCollectors wires the running collectors into the API package. Follows the same
 // package-hook pattern as SetAlertEngine / SetMetricsHandler.
 func SetCollectors(icmpC *icmp.Collector, snmpC *snmp.Collector) {
 	collectorsMu.Lock()
 	defer collectorsMu.Unlock()
 	liveCollectors = &LiveCollectors{ICMP: icmpC, SNMP: snmpC}
+}
+
+// LoadCollectors wires the running collectors in and gives them every device there is.
+// Settings from ThothOS that arrive meanwhile wait: otherwise a device that was read
+// before them would be polled as it was until the next start.
+func LoadCollectors(db *gorm.DB, icmpC *icmp.Collector, snmpC *snmp.Collector) {
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	SetCollectors(icmpC, snmpC)
+	database.LoadDevicesIntoCollectors(db, icmpC, snmpC)
 }
 
 // GetCollectors returns the registered collectors, or nil if none are wired

@@ -289,7 +289,7 @@ func runConfigLoop(ctx context.Context, cfg ThothOSSessionConfig, changed <-chan
 // switched off end the connection and take the device logins with it.
 func checkRefusedKey(cfg ThothOSSessionConfig) {
 	keyID := cfg.Client.GetApiKeyID()
-	answer, err := cfg.Client.ValidateAPIKey()
+	answer, err := cfg.Client.CheckKey()
 	if err == nil || answer == nil || !answer.Refused {
 		return // an outage, or it was only for a moment
 	}

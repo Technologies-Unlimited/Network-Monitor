@@ -188,6 +188,7 @@ func createDevice(srv *server.Server) gin.HandlerFunc {
 		// Set initial status
 		device.Status = "unknown"
 		device.ThothOSID = "" // only a pull says what is ThothOS's
+		device.SNMPTemplate = nil
 
 		// Stamp the authenticated tenant so the device is visible to the same
 		// company-scoped reads (listDevices/scopeByCompany); never trust a
@@ -281,6 +282,8 @@ func updateDevice(srv *server.Server) gin.HandlerFunc {
 			return
 		}
 		device.ThothOSID = thothosID // only a pull says what is ThothOS's
+		// Read from its own row: the one an earlier answer held comes back without its login.
+		device.SNMPTemplate = nil
 
 		// A device edited to have no enabled collector must not keep a live
 		// status the dashboard counts (nothing polls it anymore).

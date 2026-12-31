@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
@@ -197,9 +198,9 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []
 
 	for i := range devices {
 		device := &devices[i]
-		// deviceName/ipAddress are required + must be non-empty server-side; skip
-		// a malformed row rather than fail the whole batch.
-		if device.Hostname == "" || device.IPAddress == "" {
+		// ThothOS needs a name and an IP address, and refuses the whole batch for one
+		// device without: one watched by its host name stays on this monitor.
+		if device.Hostname == "" || net.ParseIP(device.IPAddress) == nil {
 			continue
 		}
 

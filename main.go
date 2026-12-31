@@ -316,8 +316,7 @@ func runServer(cmd *cobra.Command, args []string) {
 	// Publish the collectors to the API package so device create/update/delete
 	// and the ThothOS config-apply step act on the LIVE pollers, and load the
 	// existing rows so a boot with no restart already polls everything.
-	api.SetCollectors(icmpCollector, snmpCollector)
-	database.LoadDevicesIntoCollectors(db, icmpCollector, snmpCollector)
+	api.LoadCollectors(db, icmpCollector, snmpCollector)
 
 	// Publish a metrics querier so the ThothOS session's results reporter can
 	// read each device's latest status/latency/loss sample and report it UP to

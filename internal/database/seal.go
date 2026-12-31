@@ -6,29 +6,31 @@ import (
 	"gorm.io/gorm"
 )
 
-// sealedColumns is every column that holds a secret, deleted rows included.
+// sealedColumns is every column that holds a secret, deleted rows included. A row with
+// an owner came from ThothOS and can be had again.
 var sealedColumns = []struct {
-	table, where string
-	columns      []string
+	table, where, owner string
+	columns             []string
 }{
-	{"snmp_templates", "", []string{"community", "username", "auth_password", "priv_password"}},
-	{"proxy_config", "", []string{"api_key", "webhook_secret"}},
-	{"settings", "key = '" + models.SettingThothOSAPIKey + "'", []string{"value"}},
+	{"snmp_templates", "", "thoth_os_id", []string{"community", "username", "auth_password", "priv_password"}},
+	{"proxy_config", "", "''", []string{"api_key", "webhook_secret"}},
+	{"settings", "key = '" + models.SettingThothOSAPIKey + "'", "''", []string{"value"}},
 }
 
 // sealStoredSecrets encrypts, once, what an older version stored in plain text, and
-// brings what another key sealed under the current one. When no key opens a login, those
-// that came from ThothOS are dropped and it is asked for its settings again.
+// brings what another key sealed under the current one. When no key opens a login that
+// came from ThothOS, all of those are dropped and it is asked for its settings again.
 func sealStoredSecrets(db *gorm.DB) error {
 	resealed, lost := 0, 0
 	err := db.Transaction(func(tx *gorm.DB) error {
 		for _, secret := range sealedColumns {
 			for _, column := range secret.columns {
 				var rows []struct {
-					ID     int64
-					Stored string
+					ID        int64
+					Stored    string
+					ThothOSID string `gorm:"column:owner"`
 				}
-				if err := tx.Table(secret.table).Select("rowid AS id, " + column + " AS stored").
+				if err := tx.Table(secret.table).Select("rowid AS id, " + column + " AS stored, " + secret.owner + " AS owner").
 					Where(column + " <> ''").Where(secret.where).Scan(&rows).Error; err != nil {
 					return err
 				}
@@ -37,7 +39,7 @@ func sealStoredSecrets(db *gorm.DB) error {
 					if err != nil {
 						return err
 					}
-					if !readable && secret.table == "snmp_templates" {
+					if !readable && row.ThothOSID != "" {
 						lost++
 					}
 					if sealed == row.Stored {

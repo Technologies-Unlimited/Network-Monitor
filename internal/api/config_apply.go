@@ -117,7 +117,7 @@ func applyConfig(db *gorm.DB, stored models.ThothOSCopy, config *thothos.Monitor
 		}
 		templates := map[string]*models.SNMPTemplate{}
 		if !config.Lacks("snmp") {
-			oids, err := reconcileOIDs(tx, config.OIDs, stored.CompanyID, &res)
+			oids, err := reconcileOIDs(tx, config.OIDs, stored.CompanyID, &res, &live)
 			if err != nil {
 				return fmt.Errorf("OIDs: %w", err)
 			}
@@ -157,7 +157,7 @@ func applyConfig(db *gorm.DB, stored models.ThothOSCopy, config *thothos.Monitor
 //     polling forever.
 //
 // Locally-created OIDs (empty ThothOSID) that have no upstream match are left untouched.
-func reconcileOIDs(tx *gorm.DB, upstream []thothos.OID, companyID string, res *ApplyResult) (map[string]*models.OID, error) {
+func reconcileOIDs(tx *gorm.DB, upstream []thothos.OID, companyID string, res *ApplyResult, live *rewiring) (map[string]*models.OID, error) {
 	var local []models.OID
 	if err := tx.Where("company_id = ? OR thoth_os_id <> ''", companyID).Order("created_at").Find(&local).Error; err != nil {
 		return nil, err
@@ -193,9 +193,15 @@ func reconcileOIDs(tx *gorm.DB, upstream []thothos.OID, companyID string, res *A
 			return nil, err
 		}
 		*counted++
+		if err := live.pollersOf(tx, row.ID); err != nil {
+			return nil, err
+		}
 	}
 	for _, gone := range owned {
 		if err := tx.Delete(gone).Error; err != nil {
+			return nil, err
+		}
+		if err := live.pollersOf(tx, gone.ID); err != nil {
 			return nil, err
 		}
 		res.OIDsDeleted++
@@ -318,7 +324,7 @@ func sameTemplate(a, b *models.SNMPTemplate) bool {
 // followedColumns are the fields of a device that ThothOS decides.
 var followedColumns = []string{
 	"CompanyID", "Hostname", "IPAddress", "Status", "ICMPEnabled", "ICMPInterval", "PingTimeout", "PingCount", "LossLimit",
-	"SNMPEnabled", "SNMPTemplateID", "SNMPInterval", "SNMPTimeout", "SNMPRetries", "ThothOSID", "Adopted",
+	"SNMPEnabled", "SNMPTemplateID", "SNMPInterval", "SNMPTimeout", "SNMPRetries", "ThothOSID", "OwnSettings",
 }
 
 // reconcileDevices makes the devices that came from ThothOS what it says now. A device
@@ -329,14 +335,21 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 	if err := tx.Order("created_at").Find(&local).Error; err != nil {
 		return err
 	}
+	watched := make(map[string]bool, len(config.Devices))
+	for _, up := range config.Devices {
+		watched[up.ID] = true
+	}
 	owned := make(map[string]*models.Device)
-	byAddress := make(map[string]*models.Device) // the first one made here at each address
+	// The row that a device new to this monitor continues: the first one at its address that
+	// was made here, or whose own entry in ThothOS is gone.
+	byAddress := make(map[string]*models.Device)
 	for i := range local {
-		row := &local[i]
+		row, address := &local[i], deviceevents.Canonical(local[i].IPAddress)
 		if row.ThothOSID != "" {
 			owned[row.ThothOSID] = row
-		} else if _, seen := byAddress[deviceevents.Canonical(row.IPAddress)]; !seen {
-			byAddress[deviceevents.Canonical(row.IPAddress)] = row
+		}
+		if !watched[row.ThothOSID] && byAddress[address] == nil {
+			byAddress[address] = row
 		}
 	}
 
@@ -346,7 +359,10 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 		if row == nil {
 			if row = byAddress[deviceevents.Canonical(up.Address)]; row != nil {
 				delete(byAddress, deviceevents.Canonical(up.Address))
-				row.Adopted = true
+				if row.ThothOSID == "" {
+					keepOwnSettings(row)
+				}
+				delete(owned, row.ThothOSID)
 			}
 		}
 		counted := &res.DevicesUpdated
@@ -375,10 +391,12 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 		return nil
 	}
 	for _, gone := range owned {
-		if gone.Adopted {
-			gone.ThothOSID, gone.Adopted = "", false
-			gone.PingTimeout, gone.PingCount, gone.LossLimit = 0, 0, 0
-			gone.SNMPInterval, gone.SNMPTimeout, gone.SNMPRetries = 0, 0, 0
+		if own := ownSettingsOf(gone); own != nil {
+			own.ping(gone)
+			own.snmp(gone)
+			gone.Hostname, gone.IPAddress = own.Hostname, own.IPAddress
+			gone.ThothOSID, gone.OwnSettings = "", ""
+			normalizeDeviceStatus(gone)
 			if err := tx.Model(gone).Select(followedColumns).Updates(gone).Error; err != nil {
 				return err
 			}
@@ -394,10 +412,53 @@ func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID stri
 	return nil
 }
 
+// ownSettings are what was set on this monitor for a device that ThothOS then came to
+// watch. They count again for whatever ThothOS does not say about it.
+type ownSettings struct {
+	Hostname, IPAddress        string
+	ICMPEnabled, SNMPEnabled   bool
+	ICMPInterval, SNMPInterval int
+	PingTimeout, PingCount     int
+	SNMPTimeout, SNMPRetries   int
+	LossLimit                  float64
+	SNMPTemplateID             *string
+}
+
+func keepOwnSettings(d *models.Device) {
+	kept, err := json.Marshal(ownSettings{
+		Hostname: d.Hostname, IPAddress: d.IPAddress, ICMPEnabled: d.ICMPEnabled, SNMPEnabled: d.SNMPEnabled,
+		ICMPInterval: d.ICMPInterval, SNMPInterval: d.SNMPInterval, PingTimeout: d.PingTimeout, PingCount: d.PingCount,
+		SNMPTimeout: d.SNMPTimeout, SNMPRetries: d.SNMPRetries, LossLimit: d.LossLimit, SNMPTemplateID: d.SNMPTemplateID,
+	})
+	if err == nil {
+		d.OwnSettings = string(kept)
+	}
+}
+
+// ownSettingsOf returns nil for a device that came from ThothOS.
+func ownSettingsOf(d *models.Device) *ownSettings {
+	if d.OwnSettings == "" {
+		return nil
+	}
+	own := &ownSettings{Hostname: d.Hostname, IPAddress: d.IPAddress}
+	if err := json.Unmarshal([]byte(d.OwnSettings), own); err != nil {
+		log.Error().Err(err).Str("device", d.Hostname).Msg("What was set here for a device can't be read")
+	}
+	return own
+}
+
+func (o *ownSettings) ping(d *models.Device) {
+	d.ICMPEnabled, d.ICMPInterval, d.PingTimeout, d.PingCount, d.LossLimit = o.ICMPEnabled, o.ICMPInterval, o.PingTimeout, o.PingCount, o.LossLimit
+}
+
+func (o *ownSettings) snmp(d *models.Device) {
+	d.SNMPEnabled, d.SNMPTemplateID, d.SNMPInterval, d.SNMPTimeout, d.SNMPRetries = o.SNMPEnabled, o.SNMPTemplateID, o.SNMPInterval, o.SNMPTimeout, o.SNMPRetries
+}
+
 // followed is what ThothOS decides about a device, to tell whether anything changed.
 type followed struct {
 	companyID, hostname, address, status, thothosID, template string
-	adopted, icmp, snmp                                       bool
+	icmp, snmp                                                bool
 	icmpInterval, pingTimeout, pingCount                      int
 	snmpInterval, snmpTimeout, snmpRetries                    int
 	lossLimit                                                 float64
@@ -406,7 +467,7 @@ type followed struct {
 func followedOf(d *models.Device) followed {
 	f := followed{
 		companyID: d.CompanyID, hostname: d.Hostname, address: d.IPAddress, status: d.Status, thothosID: d.ThothOSID,
-		adopted: d.Adopted, icmp: d.ICMPEnabled, snmp: d.SNMPEnabled,
+		icmp: d.ICMPEnabled, snmp: d.SNMPEnabled,
 		icmpInterval: d.ICMPInterval, pingTimeout: d.PingTimeout, pingCount: d.PingCount, lossLimit: d.LossLimit,
 		snmpInterval: d.SNMPInterval, snmpTimeout: d.SNMPTimeout, snmpRetries: d.SNMPRetries,
 	}
@@ -416,11 +477,13 @@ func followedOf(d *models.Device) followed {
 	return f
 }
 
-// followDevice sets what ThothOS says about a device. What it leaves out of an adopted
-// one stays as it was set on this monitor.
+// followDevice sets what ThothOS says about a device. What it leaves out is off, or as it
+// was set on this monitor for a device that was made here.
 func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice, templates map[string]*models.SNMPTemplate, config *thothos.MonitorConfig) {
 	row.CompanyID, row.ThothOSID, row.Hostname, row.IPAddress = companyID, up.ID, up.Name, up.Address
+	own := ownSettingsOf(row)
 	switch {
+	case config.Lacks("icmp"):
 	case up.Ping != nil:
 		row.ICMPEnabled = true
 		row.ICMPInterval = max(seconds(up.Ping.IntervalSeconds), minPollSeconds)
@@ -436,7 +499,9 @@ func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice,
 		if up.Limits.PacketLossPct != nil {
 			row.LossLimit = *up.Limits.PacketLossPct
 		}
-	case !row.Adopted:
+	case own != nil:
+		own.ping(row)
+	default:
 		row.ICMPEnabled = false
 	}
 	switch {
@@ -449,7 +514,9 @@ func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice,
 			row.SNMPInterval = max(seconds(up.SNMP.IntervalSeconds), minPollSeconds)
 		}
 		row.SNMPTimeout, row.SNMPRetries = seconds(up.SNMP.TimeoutSeconds), seconds(up.SNMP.Retries)
-	case !row.Adopted:
+	case own != nil:
+		own.snmp(row)
+	default:
 		row.SNMPEnabled, row.SNMPTemplateID = false, nil
 	}
 	normalizeDeviceStatus(row)
@@ -560,6 +627,20 @@ func (r *rewiring) usersOf(tx *gorm.DB, templateID string) error {
 	}
 	for _, id := range ids {
 		r.device(id)
+	}
+	return nil
+}
+
+// pollersOf adds the devices with a template, one made here included, that asks for an OID.
+func (r *rewiring) pollersOf(tx *gorm.DB, oidID string) error {
+	var templates []models.SNMPTemplate
+	if err := tx.Model(&models.OID{ID: oidID}).Association("Templates").Find(&templates); err != nil {
+		return err
+	}
+	for _, template := range templates {
+		if err := r.usersOf(tx, template.ID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
