@@ -69,3 +69,31 @@ func TestFirstStartWithDeviceEventsKeepsWhatWasReported(t *testing.T) {
 		})
 	}
 }
+
+// TestADeviceWithoutANodeCanBeAdded: with the settings Initialize opens the database
+// with, which enforce foreign keys, and through the seed a fresh install starts with.
+func TestADeviceWithoutANodeCanBeAdded(t *testing.T) {
+	t.Setenv("DB_PATH", filepath.Join(t.TempDir(), "fresh.db"))
+	db, err := Initialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.Close()
+		}
+	})
+	if err := SeedDefaults(db); err != nil {
+		t.Fatalf("seed a fresh install: %v", err)
+	}
+	device := models.Device{Hostname: "Router 1", IPAddress: "192.0.2.1", ICMPEnabled: true}
+	if err := db.Create(&device).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.First(&device, "id = ?", device.ID).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Save(&device).Error; err != nil { // as the edit form does
+		t.Fatal(err)
+	}
+}

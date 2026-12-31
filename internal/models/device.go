@@ -27,7 +27,9 @@ type Device struct {
 	// clean "up".
 	PacketLoss  float64 `gorm:"default:0"`
 	LastSeen    *time.Time `gorm:"index"`
-	NodeID      string         `gorm:"index"`
+	// NodeID is the node that watches the device, nil for the server itself. The
+	// column references nodes, so an empty string there was refused with every insert.
+	NodeID      *string        `gorm:"index"`
 	CreatedAt   time.Time      `gorm:"autoCreateTime"`
 	UpdatedAt   time.Time      `gorm:"autoUpdateTime"`
 	DeletedAt   gorm.DeletedAt `gorm:"index"`
