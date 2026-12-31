@@ -240,53 +240,22 @@ func runServer(cmd *cobra.Command, args []string) {
 	}
 
 	// Initialize ThothOS connection if configured
-	var thothosClient *thothos.Client
 	if thothosURL != "" && thothosAPIKey != "" {
-		thothosClient = thothos.NewClient(thothosURL, thothosAPIKey)
+		thothosClient := thothos.NewClient(thothosURL, thothosAPIKey)
 
-		// Validate API key
-		authResult, err := thothosClient.ValidateAPIKey()
-		if err != nil {
-			log.Error().Err(err).Msg("Failed to validate ThothOS API key - running in standalone mode")
-			middleware.SetStandaloneMode(true)
-		} else {
-			log.Info().
-				Str("companyId", authResult.CompanyID).
-				Str("apiKeyId", authResult.ApiKeyID).
-				Msg("ThothOS API key validated successfully")
-
-			// Set global auth context
-			middleware.SetGlobalAuthContext(&middleware.AuthContext{
-				CompanyID:   authResult.CompanyID,
-				APIKeyID:    authResult.ApiKeyID,
-				ProxyID:     authResult.ProxyID,
-				Permissions: authResult.Permissions,
-			})
-
-			// Register this proxy with ThothOS and start the heartbeat +
-			// config-pull/apply session under a cancelable context. This is the
-			// same routine the login and settings-connect flows call, so all
-			// three entry points bring the proxy fully online (register -> apply
-			// config -> heartbeat + periodic re-apply) rather than only the boot
-			// path. Config now flows via the pull-apply loop, not a webhook push.
-			proxyConfig, err := api.StartThothOSSession(api.ThothOSSessionConfig{
-				Client:      thothosClient,
-				DB:          db,
-				ProxyName:   proxyName,
-				Description: fmt.Sprintf("Network Monitor Proxy v%s", version),
-				IPAddress:   netutil.OutboundIP(),
-				Port:        serverPort,
-				Version:     version,
-			})
-			if err != nil {
-				log.Error().Err(err).Msg("Failed to register proxy with ThothOS")
-			} else {
-				log.Info().
-					Str("proxyId", proxyConfig.ID).
-					Str("proxyName", proxyConfig.ProxyName).
-					Msg("Proxy registered with ThothOS")
-			}
-		}
+		// Bring the proxy online, now or as soon as ThothOS can be reached. This ends
+		// in the same routine the login and settings-connect flows call, so all three
+		// entry points bring the proxy fully online (register -> apply config ->
+		// heartbeat + periodic re-apply).
+		api.ConnectOnBoot(api.ThothOSSessionConfig{
+			Client:      thothosClient,
+			DB:          db,
+			ProxyName:   proxyName,
+			Description: fmt.Sprintf("Network Monitor Proxy v%s", version),
+			IPAddress:   netutil.OutboundIP(),
+			Port:        serverPort,
+			Version:     version,
+		})
 	} else {
 		log.Warn().Msg("ThothOS not configured - running in standalone mode")
 		log.Warn().Msgf("Configure ThothOS at http://localhost:%d/settings to enable integration", serverPort)

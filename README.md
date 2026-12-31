@@ -281,7 +281,7 @@ Each message has its own ID and a number that only grows for its device, and is 
 
 The 30 second report says `eventsVersion`, so ThothOS raises no alert from it as well. A ThothOS from before device events ignores that field, does not know `reportDeviceEvents`, and alerts from the report as it always did.
 
-Config transfer is pull-based on a jittered 60-120s ticker (the previous webhook-push receiver was removed). Each pull **applies** the fetched config to the local SQLite store and the running collectors, and the persisted copy lets the proxy keep polling during a ThothOS outage.
+Config transfer is pull-based on a jittered 60-120s ticker (the previous webhook-push receiver was removed). Each pull **applies** the fetched config to the local SQLite store and the running collectors, and the persisted copy lets the proxy keep polling during a ThothOS outage. A proxy that starts while ThothOS cannot be reached runs standalone and connects by itself once it can.
 
 ### API Key Permissions
 

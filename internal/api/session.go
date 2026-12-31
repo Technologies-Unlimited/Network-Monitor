@@ -199,6 +199,68 @@ func StartThothOSSession(cfg ThothOSSessionConfig) (*thothos.ProxyConfig, error)
 	return proxyConfig, nil
 }
 
+// bootRetryMin/bootRetryMax bound the pause between two tries to connect with the
+// saved credentials after a start that could not reach ThothOS. Package vars only so
+// tests can shrink them.
+var (
+	bootRetryMin = 10 * time.Second
+	bootRetryMax = 5 * time.Minute
+)
+
+// ConnectOnBoot connects with the saved credentials. When that fails the monitor runs
+// standalone and keeps trying: after a power cut it is often up before the internet
+// is, and before this it then reported nothing until someone restarted it.
+func ConnectOnBoot(cfg ThothOSSessionConfig) {
+	err := connectSaved(cfg)
+	if err == nil {
+		return
+	}
+	log.Error().Err(err).Msg("Failed to connect to ThothOS - trying again until it can be reached")
+	if middleware.GetGlobalAuthContext() == nil {
+		middleware.SetStandaloneMode(true)
+	}
+	safego.Go("thothos-boot-retry", func() {
+		for pause := bootRetryMin; ; pause = min(pause*2, bootRetryMax) {
+			time.Sleep(pause)
+			// Connected through the login or the settings meanwhile, or disconnected for
+			// good: a disconnect deletes the saved credentials.
+			if ThothOSSessionActive() || installedThothOSOrigin(cfg.DB) == "" {
+				return
+			}
+			if err := connectSaved(cfg); err != nil {
+				log.Warn().Err(err).Msg("Still no connection to ThothOS")
+				continue
+			}
+			return
+		}
+	})
+}
+
+// connectSaved validates the key and starts the session.
+func connectSaved(cfg ThothOSSessionConfig) error {
+	auth, err := cfg.Client.ValidateAPIKey()
+	if err != nil {
+		return err
+	}
+	middleware.SetGlobalAuthContext(&middleware.AuthContext{
+		CompanyID:   auth.CompanyID,
+		APIKeyID:    auth.ApiKeyID,
+		ProxyID:     auth.ProxyID,
+		Permissions: auth.Permissions,
+	})
+	proxyConfig, err := StartThothOSSession(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to register proxy with ThothOS: %w", err)
+	}
+	middleware.SetStandaloneMode(false)
+	log.Info().
+		Str("companyId", auth.CompanyID).
+		Str("proxyId", proxyConfig.ID).
+		Str("proxyName", proxyConfig.ProxyName).
+		Msg("Proxy registered with ThothOS")
+	return nil
+}
+
 // runConfigSyncLoop re-pulls and re-applies the ThothOS config on a jittered
 // cadence until ctx is cancelled (disconnect/logout/shutdown stops it cleanly).
 func runConfigSyncLoop(ctx context.Context, cfg ThothOSSessionConfig) {
