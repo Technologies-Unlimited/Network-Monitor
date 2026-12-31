@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -581,24 +582,24 @@ func TestHalfAPullChangesNothing(t *testing.T) {
 // TestSettingsReachDeviceEvents: each address waits as long as its own template says and
 // has its own limits, right after a pull and after a start without ThothOS.
 func TestSettingsReachDeviceEvents(t *testing.T) {
-	withLiveCollectors(t)
-	fake := newConfigThothOS(t)
-	fake.set(map[string]any{"latencyMs": 100, "downAfterSeconds": 0.2}, "devices", "d-switch", "limits")
-	db, client := connected(t, fake)
-	device := &models.Device{ID: "d1", Hostname: "Switch", IPAddress: "10.0.0.1"}
-
-	for name, start := range map[string]func(){
-		"pulled": func() { mustSync(t, db, client) },
-		"stored": func() { UseStoredConfig(db) },
-	} {
-		t.Run(name, func(t *testing.T) {
+	for _, when := range []string{"pulled", "started again"} {
+		t.Run(when, func(t *testing.T) {
+			withLiveCollectors(t)
+			fake := newConfigThothOS(t)
+			fake.set(map[string]any{"latencyMs": 100, "downAfterSeconds": 0.2}, "devices", "d-switch", "limits")
+			db, client := connected(t, fake)
+			if when == "started again" {
+				mustSync(t, db, client)
+			}
 			tracker := deviceevents.New(db, func() string { return "c1" })
 			SetDeviceEvents(tracker)
 			t.Cleanup(func() { SetDeviceEvents(nil) })
-			if name == "stored" {
+			if when == "started again" {
+				UseStoredConfig(db)
+			} else {
 				mustSync(t, db, client)
 			}
-			start()
+			device := &models.Device{ID: "d1", Hostname: "Switch", IPAddress: "10.0.0.1"}
 			for range 3 {
 				tracker.ObserveLatency(device, 250)
 				tracker.ObserveStatus(device, true, 0)
@@ -611,8 +612,6 @@ func TestSettingsReachDeviceEvents(t *testing.T) {
 			if len(events) != 1 || events[0].Kind != "limit_crossed" || events[0].LimitValue != 100 {
 				t.Fatalf("events = %+v, want the latency limit crossed", events)
 			}
-			db.Where("1 = 1").Delete(&models.DeviceEvent{})
-			db.Where("1 = 1").Delete(&models.DeviceEventState{})
 		})
 	}
 }
@@ -759,7 +758,10 @@ func TestSwitchedOffKeyTakesTheLoginsAway(t *testing.T) {
 				fake.with(tc.then)
 				if when == "starting" {
 					middleware.SetGlobalAuthContext(nil)
-					ConnectOnBoot(ThothOSSessionConfig{Client: thothos.NewClient(fake.server.URL, "tk_test"), DB: db, ProxyName: "test"})
+					err := connectSaved(ThothOSSessionConfig{Client: thothos.NewClient(fake.server.URL, "tk_test"), DB: db, ProxyName: "test"}, func() bool { return true })
+					if errors.Is(err, errKeySwitchedOff) != tc.taken || err == nil {
+						t.Errorf("err = %v", err)
+					}
 				}
 				if tc.taken {
 					eventually(t, "the end of the logins", func() bool { return !deviceAt(t, db, "10.0.0.1").SNMPTemplate.HasLogin() })
