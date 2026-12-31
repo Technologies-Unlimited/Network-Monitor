@@ -659,6 +659,41 @@
                 </div>
             </div>
 
+            <!-- Device Alerts Section -->
+            <div class="settings-section">
+                <h3>Device Alerts</h3>
+                <div class="settings-info">
+                    <strong>When ThothOS is told that a device went down or came back.</strong>
+                    A trigger time set on a ThothOS polling template wins over the waiting time below.
+                </div>
+
+                <div class="config-form">
+                    <div class="form-group">
+                        <label for="alert-wait-seconds">Waiting time (seconds)</label>
+                        <input type="number" id="alert-wait-seconds" min="1" max="86400" step="1" />
+                        <span class="hint">How long a device must stay down, or up, before it counts. One missed ping never counts.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="alert-flap-changes">Changes that mean flapping</label>
+                        <input type="number" id="alert-flap-changes" min="2" max="100" step="1" />
+                        <span class="hint">A device that changes this often within the minutes below is reported once as going up and down.</span>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="alert-flap-minutes">Flapping window (minutes)</label>
+                        <input type="number" id="alert-flap-minutes" min="1" max="1440" step="1" />
+                        <span class="hint">It has settled, and is reported again, once it stays up or down for this long.</span>
+                    </div>
+
+                    <div class="button-group">
+                        <button id="btn-save-device-alerts" class="btn btn-primary" onclick="saveDeviceAlerts()">
+                            Save
+                        </button>
+                    </div>
+                </div>
+            </div>
+
             <!-- Theme Section -->
             <div class="settings-section">
                 <h3>Theme</h3>
@@ -979,6 +1014,48 @@
             } finally {
                 btnDisconnect.disabled = false;
                 btnDisconnect.textContent = 'Disconnect';
+            }
+        }
+
+        const deviceAlertFields = {
+            waitSeconds: 'alert-wait-seconds',
+            flapChanges: 'alert-flap-changes',
+            flapMinutes: 'alert-flap-minutes',
+        };
+
+        // Load when a device change is reported
+        async function loadDeviceAlerts() {
+            try {
+                const response = await fetch('/api/v1/settings/device-alerts');
+                const data = await response.json();
+                for (const [name, id] of Object.entries(deviceAlertFields)) {
+                    document.getElementById(id).value = data[name] ?? '';
+                }
+            } catch (error) {
+                console.error('Failed to load the device alert settings:', error);
+            }
+        }
+
+        // Save when a device change is reported
+        async function saveDeviceAlerts() {
+            const settings = {};
+            for (const [name, id] of Object.entries(deviceAlertFields)) {
+                settings[name] = Number(document.getElementById(id).value);
+            }
+            try {
+                const response = await fetch('/api/v1/settings/device-alerts', {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(settings)
+                });
+                const data = await response.json();
+                if (data.success) {
+                    showSuccess(data.message);
+                } else {
+                    showError(data.error || 'Failed to save the device alert settings');
+                }
+            } catch (error) {
+                showError('Failed to save the device alert settings: ' + error.message);
             }
         }
 
@@ -1427,6 +1504,7 @@
 
         // Initialize
         loadSettings();
+        loadDeviceAlerts();
         loadVersionInfo();
     </script>
 </body>

@@ -24,6 +24,7 @@ When connected to ThothOS (technologiesunlimited.net), Network Monitor operates 
 - **Centralized management** - SNMP templates, ICMP templates, and IPAM data pulled from ThothOS
 - **Pull-based config sync** - The proxy re-pulls templates, OIDs, and IPAM data on a jittered 60-120s ticker and **applies** them to the live SQLite store and the running collectors (no webhook receiver; the proxy keeps a persisted local copy so it keeps polling during a ThothOS outage)
 - **Results reported up to ThothOS** - The proxy batches each device's latest status (up/down), latency, and packet loss and posts them to ThothOS every 30s, so a down device on the buyer's LAN is visible in the dashboard
+- **Device alerts, one message per change** - The proxy decides itself when a device went down, came back, keeps going up and down, or crossed a limit, and sends ThothOS one short message for it. See [Device Alerts](#device-alerts)
 - **OID sync (bidirectional)** - Push-up: OIDs created/edited/deleted locally are pushed to ThothOS (user-action driven). Down-sync: on the config pull ticker the proxy reconciles ThothOS-owned OIDs into its local store — creating new ones, adopting oid-string matches, updating changed fields, and deleting local rows whose upstream OID was removed. Locally-created OIDs (never pushed) are left untouched, and a failed pull deletes nothing (so a control-plane blip can't wipe the local table)
 - **User authentication** - Login through ThothOS with MFA support
 
@@ -36,8 +37,8 @@ When connected to ThothOS (technologiesunlimited.net), Network Monitor operates 
 │  ├── IPAM (Supernets, Subnets, Pools, VLANs)               │
 │  └── User & API key management                              │
 └────────────────────────┬────────────────────────────────────┘
-              GraphQL API │ ▲ results (reportMonitoringResults)
-   config pull + heartbeat│ │ every 30s
+              GraphQL API │ ▲ results (reportMonitoringResults) every 30s
+   config pull + heartbeat│ │ changes (reportDeviceEvents) as they happen
                          ▼ │
 ┌─────────────────────────────────────────────────────────────┐
 │           Network Monitor Proxy                             │
@@ -45,7 +46,8 @@ When connected to ThothOS (technologiesunlimited.net), Network Monitor operates 
 │  ├── Real-time polling (SNMP/ICMP)                         │
 │  ├── Distributed nodes via gRPC                            │
 │  ├── 60-120s config pull + apply ticker                     │
-│  └── 30s results reporter (status/latency/loss up)          │
+│  ├── 30s results reporter (status/latency/loss up)          │
+│  └── Device event sender (one message per change)           │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -264,6 +266,20 @@ When connected to ThothOS, the following data is synchronized:
 | **OIDs** | Bidirectional | push-up on create/edit; down-sync on the 60-120s pull | SNMP object identifiers. Push-up: local create/edit/delete → ThothOS (user-driven). Down-sync: ThothOS → proxy create/adopt/update/delete (upstream deletes reap ThothOS-owned local rows; locally-created rows are preserved) |
 | **Heartbeat** | Local → ThothOS | ~60s | Liveness + device/node counts (`proxyHeartbeat`) |
 | **Monitoring Results** | Local → ThothOS | 30s batch | Per-device up/down status, latency, and packet loss (`reportMonitoringResults`); companyId is injected server-side from the API key |
+| **Device Events** | Local → ThothOS | As they happen | One message per change that lasted (`reportDeviceEvents`), kept in SQLite until ThothOS has it |
+
+### Device Alerts
+
+While it is connected to ThothOS, the proxy follows every ping result and tells ThothOS about a change once (`internal/deviceevents`):
+
+- **Down and up** count after the waiting time and at least two pings in a row, so one missed ping is never an alert. A trigger time on a ThothOS polling template wins over the setting.
+- **Flapping**: 4 changes within 10 minutes are told once, then nothing until the device keeps one state for 10 minutes. That message says how often it dropped.
+- **Limits**: a latency or packet loss limit from an ICMP monitoring template is told when it is crossed and when it clears, after the same waiting time.
+- **Everything down at once** is one message about the proxy's network, not one for each device.
+
+Each message has its own ID and a number that only grows for its device, and is saved in the same transaction as the state it follows from. It is sent oldest first and deleted once ThothOS says it has it. While ThothOS cannot be reached the proxy tries again after 5 seconds, then twice as long each time, up to 5 minutes. A device whose messages wait for more than a day gets one instead: how it is now, and how often it went down.
+
+The 30 second report says `eventsVersion`, so ThothOS raises no alert from it as well. A ThothOS from before device events ignores that field, does not know `reportDeviceEvents`, and alerts from the report as it always did.
 
 Config transfer is pull-based on a jittered 60-120s ticker (the previous webhook-push receiver was removed). Each pull **applies** the fetched config to the local SQLite store and the running collectors, and the persisted copy lets the proxy keep polling during a ThothOS outage.
 
@@ -351,6 +367,11 @@ All configuration is managed through the **Settings** page at `http://localhost:
 - **Test Connection** - Validate your API key before connecting
 - **Connect/Disconnect** - Enable or disable ThothOS integration
 
+#### Device Alerts
+- **Waiting time** - How long a device must stay down, or up, before ThothOS is told (default 60 seconds)
+- **Changes that mean flapping** - Changes within the window that make a device flapping (default 4)
+- **Flapping window** - That window, and how long the device must then keep one state to have settled (default 10 minutes)
+
 #### Theme Selection
 Choose from three visual themes:
 - **Dark** - Modern dark theme with blue accents (default)
@@ -427,6 +448,7 @@ Network-Monitor/
 │   ├── middleware/          # Authentication middleware
 │   ├── templates/           # Zabbix template parser
 │   ├── thothos/             # ThothOS GraphQL client
+│   ├── deviceevents/        # Finds the device changes ThothOS is told about
 │   └── server/              # Server state management
 ├── proto/
 │   └── node/                # Protobuf definitions
@@ -453,7 +475,9 @@ Uses SQLite with GORM ORM. Key tables:
 | `alert_rules` | Alert rule definitions |
 | `snmp_templates` | SNMP polling templates |
 | `oids` | SNMP OID definitions (syncs with ThothOS) |
-| `settings` | Application settings (theme, ThothOS config) |
+| `settings` | Application settings (theme, ThothOS config, device alerts) |
+| `device_events` | Messages about device changes that wait for ThothOS |
+| `device_event_states` | What each device was last told to be, so a restart tells nothing twice |
 | `proxy_configs` | ThothOS proxy registration data |
 
 ## Cross-Platform Builds
