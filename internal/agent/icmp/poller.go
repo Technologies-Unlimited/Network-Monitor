@@ -47,6 +47,10 @@ type Collector struct {
 	// the collector-wide base cadence. Guarded by mu.
 	lastPolled map[string]time.Time
 
+	// observer is told every ping result; nil in tests that need none. Set once,
+	// before Start.
+	observer Observer
+
 	// Raw-socket privilege health. On an unprivileged Linux/container install
 	// every ping fails; instead of silently flipping every device to "down"
 	// (a false all-down alert storm indistinguishable from a real outage), the
@@ -55,6 +59,21 @@ type Collector struct {
 	healthMu      sync.RWMutex
 	rawSocketErr  error
 	privCheckOnce sync.Once
+}
+
+// Observer follows the ping results of each device: internal/deviceevents finds the
+// changes ThothOS is told about.
+type Observer interface {
+	// ObserveLatency is called for a ping that was answered, just before ObserveStatus.
+	ObserveLatency(device *models.Device, latencyMs float64)
+	ObserveStatus(device *models.Device, up bool, lossPct float64)
+	// Forget is called when a device is no longer pinged.
+	Forget(deviceID string)
+}
+
+// SetObserver wires the observer. Call it before Start and before devices are added.
+func (c *Collector) SetObserver(o Observer) {
+	c.observer = o
 }
 
 // NewCollector creates a new ICMP collector
@@ -92,6 +111,9 @@ func (c *Collector) RemoveDevice(deviceID string) {
 		// or edited device leaks its status/latency/loss series forever.
 		if c.metrics != nil {
 			c.metrics.ForgetDevice(deviceID)
+		}
+		if c.observer != nil {
+			c.observer.Forget(deviceID)
 		}
 	}
 }
@@ -398,6 +420,9 @@ func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 			Msg("Ping completed")
 
 		c.metrics.RecordPingSuccess(device.ID, device.IPAddress, latency)
+		if c.observer != nil {
+			c.observer.ObserveLatency(device, latency)
+		}
 	} else {
 		log.Warn().
 			Str("device", device.Hostname).
@@ -452,6 +477,10 @@ func (c *Collector) recordLossAndStatus(device *models.Device, loss float64) {
 			statusVal = 1
 		}
 		c.metrics.RecordDeviceStatus(device.ID, device.IPAddress, statusVal)
+	}
+
+	if c.observer != nil {
+		c.observer.ObserveStatus(device, status == "up", loss)
 	}
 
 	if c.db == nil {

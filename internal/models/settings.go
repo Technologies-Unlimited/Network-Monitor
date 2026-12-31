@@ -110,6 +110,9 @@ var AllSettingKeys = []string{
 	SettingThothOSURL,
 	SettingThothOSAPIKey,
 	SettingProxyName,
+	SettingDeviceAlertWaitSeconds,
+	SettingDeviceFlapChanges,
+	SettingDeviceFlapMinutes,
 }
 
 // ThothOSConfig represents the ThothOS connection settings
