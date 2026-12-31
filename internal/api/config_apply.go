@@ -1,461 +1,600 @@
 package api
 
 import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/deviceevents"
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/middleware"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/thothos"
 	"github.com/rs/zerolog/log"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
-// minPollInterval floors any template-derived poll interval so a mis-typed
-// (or zero-fractional) ThothOS polling template can never turn a collector into
-// a busy-loop.
-const minPollInterval = 5 * time.Second
+// minPollSeconds floors any poll interval from ThothOS so a mis-typed (or
+// zero-fractional) one can never turn a collector into a busy-loop.
+const minPollSeconds = 5
 
-// applyMu serializes the whole apply step so the periodic config-sync loop and
-// a manual /monitor/sync (or /ipam/sync) can't run reconciliation concurrently
-// and, e.g., both create the same OID because each read the local set before the
-// other's write landed.
+// applyMu serializes everything that writes the settings from ThothOS, or takes the
+// logins among them away, together with the live collectors that follow it.
 var applyMu sync.Mutex
 
-// IPAMCounts is the number of IPAM records fetched from ThothOS. IPAM is served
-// live (there is no local IPAM model in this stage), so these are "fetched",
-// not "persisted".
-type IPAMCounts struct {
-	Supernets   int `json:"supernets"`
-	Subnets     int `json:"subnets"`
-	Pools       int `json:"pools"`
-	IPAddresses int `json:"ipAddresses"`
-	VLANs       int `json:"vlans"`
-}
-
-// ApplyResult is the honest, per-run accounting of a config pull+apply: what
-// was actually persisted into SQLite and pushed into the live collectors (not
-// merely fetched and discarded, which was the old "synced successfully" lie).
+// ApplyResult is the honest account of one look at ThothOS: what was written into
+// SQLite and handed to the live collectors.
 type ApplyResult struct {
-	OIDsAdopted            int        `json:"oidsAdopted"`
-	OIDsCreated            int        `json:"oidsCreated"`
-	OIDsUpdated            int        `json:"oidsUpdated"`
-	OIDsDeleted            int        `json:"oidsDeleted"`
-	SNMPTemplatesPersisted int        `json:"snmpTemplatesPersisted"`
-	ICMPIntervalSeconds    int        `json:"icmpIntervalSeconds"`
-	SNMPIntervalSeconds    int        `json:"snmpIntervalSeconds"`
-	PingTimeoutSeconds     int        `json:"pingTimeoutSeconds"`
-	ICMPLossThreshold      float64    `json:"icmpLossThreshold"`
-	IPAMFetched            IPAMCounts `json:"ipamFetched"`
-	Warnings               []string   `json:"warnings,omitempty"`
+	Version   string `json:"version"`
+	Unchanged bool   `json:"unchanged"` // this monitor had that version already
+
+	OIDsAdopted          int `json:"oidsAdopted"`
+	OIDsCreated          int `json:"oidsCreated"`
+	OIDsUpdated          int `json:"oidsUpdated"`
+	OIDsDeleted          int `json:"oidsDeleted"`
+	SNMPTemplatesSaved   int `json:"snmpTemplatesSaved"`
+	SNMPTemplatesDeleted int `json:"snmpTemplatesDeleted"`
+	DevicesAdded         int `json:"devicesAdded"`
+	DevicesUpdated       int `json:"devicesUpdated"`
+	DevicesRemoved       int `json:"devicesRemoved"`
+
+	Warnings []string `json:"warnings,omitempty"`
 }
 
-// applyConfigFromClient pulls the monitoring config from ThothOS and APPLIES it:
-//   - OIDs are reconciled into the local SQLite oids table (adopt by oid-string,
-//     down-sync missing, update changed) — see reconcileOIDs.
-//   - SNMP templates are upserted by ThothOS id.
-//   - polling-template frequencies retune the LIVE collectors via SetInterval.
-//   - IPAM is fetched and counted honestly (served live, not mirrored locally).
-//
-// Merge semantic (documented per the audit's "pick the safer semantic"):
-// down-sync is create/adopt/update PLUS scoped delete-propagation. A local row
-// that ThothOS OWNS (non-empty ThothOSID) and that a SUCCESSFUL pull no longer
-// returns is deleted locally (its upstream OID was removed) — see reconcileOIDs.
-// Two safety rails keep a control-plane blip from wiping live config out from
-// under an on-prem proxy: (1) a locally-created row (empty ThothOSID) is the
-// proxy's own and is NEVER deleted by the down-sync; (2) a FAILED pull
-// (GetOIDs error) bails before any mutation, so only a genuine empty-but-
-// successful pull can delete the (now upstream-absent) ThothOS-owned rows.
-func applyConfigFromClient(db *gorm.DB, client *thothos.Client) ApplyResult {
+// errNoLongerConnected means that the monitor was disconnected, or connected to another
+// company, while the answer was on its way.
+var errNoLongerConnected = errors.New("no longer connected to this company")
+
+// syncConfig asks ThothOS for the settings it has for this monitor, and stores and uses
+// them when they are not the ones it has (ThothOS#8558). Whatever fails, the monitor
+// goes on with what it had: the new settings count only once all of them are stored.
+func syncConfig(db *gorm.DB, client *thothos.Client) (ApplyResult, error) {
+	version, config, err := client.PullMonitorConfig(heldConfigVersion(db, client.GetCompanyID()))
+	if err != nil {
+		return ApplyResult{}, err
+	}
+
 	applyMu.Lock()
 	defer applyMu.Unlock()
-
-	res := ApplyResult{}
-
-	companyID := client.GetCompanyID()
-	if companyID == "" {
-		// Without a tenant we can't safely stamp persisted rows; still apply the
-		// collector intervals (they're global to this proxy).
-		res.Warnings = append(res.Warnings, "no company id on client; skipping OID/template persistence")
-	} else {
-		adopted, created, updated, deleted, oidWarns := reconcileOIDs(db, client, companyID)
-		res.OIDsAdopted, res.OIDsCreated, res.OIDsUpdated, res.OIDsDeleted = adopted, created, updated, deleted
-		res.Warnings = append(res.Warnings, oidWarns...)
-
-		persisted, tmplWarns := persistSNMPTemplates(db, client, companyID)
-		res.SNMPTemplatesPersisted = persisted
-		res.Warnings = append(res.Warnings, tmplWarns...)
+	if auth := middleware.GetGlobalAuthContext(); auth == nil || auth.CompanyID != client.GetCompanyID() {
+		return ApplyResult{}, errNoLongerConnected
 	}
-
-	icmpPolling, err := client.GetICMPPollingTemplates()
-	if err != nil {
-		res.Warnings = append(res.Warnings, "ICMP polling templates: "+err.Error())
+	now := time.Now()
+	if config == nil {
+		return ApplyResult{Version: version, Unchanged: true},
+			db.Model(&models.ThothOSCopy{}).Where("version = ?", version).
+				Updates(map[string]interface{}{"confirmed_at": now, "key_expires_at": client.KeyExpiresAt()}).Error
 	}
-	icmpSecs, snmpSecs, pingSecs, intervalWarns := applyPollingIntervals(client, icmpPolling)
-	res.ICMPIntervalSeconds = icmpSecs
-	res.SNMPIntervalSeconds = snmpSecs
-	res.PingTimeoutSeconds = pingSecs
-	res.Warnings = append(res.Warnings, intervalWarns...)
-
-	icmpMonitoring, monitoringErr := client.GetICMPMonitoringTemplates()
-	if monitoringErr != nil {
-		res.Warnings = append(res.Warnings, "ICMP monitoring templates: "+monitoringErr.Error())
-	}
-	res.ICMPLossThreshold = applyLossThreshold(icmpMonitoring)
-
-	// Only from a complete pull: half of it would drop limits that are still set.
-	if err == nil && monitoringErr == nil {
-		if monitors, monitorsErr := client.GetICMPMonitors(); monitorsErr != nil {
-			res.Warnings = append(res.Warnings, "ICMP monitors: "+monitorsErr.Error())
-		} else if tracker := getDeviceEvents(); tracker != nil {
-			tracker.SetPolicies(deviceEventPolicies(client.GetProxyID(), monitors, icmpMonitoring, icmpPolling))
-		}
-	}
-
-	// IPAM: fetched but served live; no local IPAM model in this stage.
-	if ipam, err := client.GetIPAMConfig(); err != nil {
-		res.Warnings = append(res.Warnings, "IPAM fetch: "+err.Error())
-	} else {
-		res.IPAMFetched = IPAMCounts{
-			Supernets:   len(ipam.Supernets),
-			Subnets:     len(ipam.Subnets),
-			Pools:       len(ipam.Pools),
-			IPAddresses: len(ipam.IPAddresses),
-			VLANs:       len(ipam.VLANs),
-		}
-	}
-
-	stampLastConfigSync(db)
-	return res
+	return applyConfig(db, models.ThothOSCopy{
+		CompanyID: client.GetCompanyID(), Version: version, TakenAt: now, ConfirmedAt: now, KeyExpiresAt: client.KeyExpiresAt(),
+	}, config)
 }
 
-// reconcileOIDs down-syncs ThothOS OIDs into the local oids table, reconciling
-// in memory to avoid duplicates:
-//   - upstream matches a local row by ThothOS id  -> update changed fields.
-//   - upstream matches a local row by oid-string with an empty ThothOSID
+// heldConfigVersion is the version of the settings this monitor has of a company, or ""
+// when it has none.
+func heldConfigVersion(db *gorm.DB, companyID string) string {
+	stored, err := loadThothOSCopy(db)
+	if err != nil || stored == nil || stored.CompanyID != companyID {
+		return ""
+	}
+	return stored.Version
+}
+
+// loadThothOSCopy returns the monitor's copy of its settings, nil when it has none.
+func loadThothOSCopy(db *gorm.DB) (*models.ThothOSCopy, error) {
+	var stored []models.ThothOSCopy
+	if err := db.Limit(1).Find(&stored).Error; err != nil || len(stored) == 0 {
+		return nil, err
+	}
+	return &stored[0], nil
+}
+
+// applyConfig makes the monitor's own rows what ThothOS says, in one transaction with
+// the version, and then has the live collectors follow.
+//
+// A row that came from ThothOS (it has a ThothOSID) follows ThothOS, deletes too. A row
+// made on this monitor stays the monitor's. A part that the key may not have is left as
+// it is: an empty list of it says nothing. The caller holds applyMu.
+func applyConfig(db *gorm.DB, stored models.ThothOSCopy, config *thothos.MonitorConfig) (ApplyResult, error) {
+	res := ApplyResult{Version: stored.Version}
+	plain, err := json.Marshal(config.WithoutLogins())
+	if err != nil {
+		return res, err
+	}
+	stored.ID, stored.Config = 1, string(plain)
+
+	var live rewiring
+	err = db.Transaction(func(tx *gorm.DB) error {
+		// First, because it writes: SQLite then gives this transaction its turn before it
+		// reads. One that reads first is refused as soon as a ping result was written since.
+		if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&stored).Error; err != nil {
+			return fmt.Errorf("the copy itself: %w", err)
+		}
+		templates := map[string]*models.SNMPTemplate{}
+		if !config.Lacks("snmp") {
+			oids, err := reconcileOIDs(tx, config.OIDs, stored.CompanyID, &res)
+			if err != nil {
+				return fmt.Errorf("OIDs: %w", err)
+			}
+			if templates, err = reconcileSNMPTemplates(tx, config, stored.CompanyID, oids, &res, &live); err != nil {
+				return fmt.Errorf("SNMP templates: %w", err)
+			}
+		}
+		if err := reconcileDevices(tx, config, stored.CompanyID, templates, &res, &live); err != nil {
+			return fmt.Errorf("devices: %w", err)
+		}
+		return live.load(tx)
+	})
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	stampLastConfigSync(db)
+
+	usePolicies(config)
+	live.follow(db)
+	if config.Lacks("logins") {
+		res.Warnings = append(res.Warnings, "This monitor's key may not have the device logins; sign in to ThothOS again on this monitor to get them")
+	}
+	if missing := slices.DeleteFunc(slices.Clone(config.Missing), func(part string) bool { return part == "logins" }); len(missing) > 0 {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("This monitor's key may not have these settings: %v", missing))
+	}
+	return res, nil
+}
+
+// reconcileOIDs down-syncs ThothOS OIDs into the local oids table and returns the local
+// row of each by its ThothOS id:
+//   - upstream matches a local row by ThothOS id -> update changed fields.
+//   - upstream matches a local row of this company by oid-string with an empty ThothOSID
 //     -> ADOPT it (backfill ThothOSID) instead of creating a duplicate.
 //   - upstream present nowhere locally -> create it (down-sync).
 //   - a local row that is ThothOS-owned (non-empty ThothOSID) but ABSENT from
-//     this pull's upstream set -> DELETE it (down-sync of an upstream delete),
-//     so a ThothOS-side delete no longer leaves a stale ghost OID polling
-//     forever.
+//     this pull -> DELETE it, so a ThothOS-side delete no longer leaves a stale ghost OID
+//     polling forever.
 //
-// Locally-created OIDs (empty ThothOSID) that have no upstream match are left
-// untouched — they are the proxy's own rows, not ThothOS-owned, and are never
-// deleted by the down-sync.
-//
-// Transient-failure guard: GetOIDs returns (nil, err) on a failed pull and
-// ([], nil) on a genuine empty-but-successful pull — the two ARE
-// distinguishable. reconcile bails on the error path below BEFORE building any
-// map or touching the DB, so a control-plane blip can never mass-delete the
-// local table; only a pull that genuinely succeeded with zero rows deletes the
-// (now upstream-absent) ThothOS-owned rows.
-func reconcileOIDs(db *gorm.DB, client *thothos.Client, companyID string) (adopted, created, updated, deleted int, warnings []string) {
-	upstream, err := client.GetOIDs()
-	if err != nil {
-		return 0, 0, 0, 0, []string{"OID pull: " + err.Error()}
-	}
-
+// Locally-created OIDs (empty ThothOSID) that have no upstream match are left untouched.
+func reconcileOIDs(tx *gorm.DB, upstream []thothos.OID, companyID string, res *ApplyResult) (map[string]*models.OID, error) {
 	var local []models.OID
-	if err := db.Where(&models.OID{CompanyID: companyID}).Find(&local).Error; err != nil {
-		return 0, 0, 0, 0, []string{"OID local read: " + err.Error()}
+	if err := tx.Where("company_id = ? OR thoth_os_id <> ''", companyID).Order("created_at").Find(&local).Error; err != nil {
+		return nil, err
 	}
-
-	// upstreamIDs is the set of ThothOS ids seen in THIS (successful) pull; any
-	// local ThothOS-owned row whose id is not in it is a propagated delete.
-	upstreamIDs := make(map[string]bool, len(upstream))
-	for _, up := range upstream {
-		upstreamIDs[up.ID] = true
-	}
-
-	byThothOSID := make(map[string]*models.OID)
+	byThothOSID := make(map[string]*models.OID, len(upstream))
 	byOIDString := make(map[string]*models.OID) // first empty-ThothOSID row per oid-string
+	owned := make(map[string]*models.OID)
 	for i := range local {
 		row := &local[i]
 		if row.ThothOSID != "" {
-			byThothOSID[row.ThothOSID] = row
-		}
-	}
-	for i := range local {
-		row := &local[i]
-		if row.ThothOSID == "" {
-			if _, seen := byOIDString[row.OID]; !seen {
-				byOIDString[row.OID] = row
-			}
+			owned[row.ThothOSID] = row
+		} else if _, seen := byOIDString[row.OID]; !seen {
+			byOIDString[row.OID] = row
 		}
 	}
 
 	for _, up := range upstream {
-		if existing, ok := byThothOSID[up.ID]; ok {
-			changed := false
-			if existing.Name != up.OIDName {
-				existing.Name = up.OIDName
-				changed = true
-			}
-			if existing.OID != up.OID {
-				existing.OID = up.OID
-				changed = true
-			}
-			if existing.Description != up.Description {
-				existing.Description = up.Description
-				changed = true
-			}
-			if changed {
-				if err := db.Save(existing).Error; err != nil {
-					warnings = append(warnings, "OID update "+up.ID+": "+err.Error())
-					continue
-				}
-				updated++
-			}
-			continue
-		}
-
-		if adoptee, ok := byOIDString[up.OID]; ok {
-			adoptee.ThothOSID = up.ID
-			adoptee.Name = up.OIDName
-			adoptee.Description = up.Description
-			if err := db.Save(adoptee).Error; err != nil {
-				warnings = append(warnings, "OID adopt "+up.OID+": "+err.Error())
-				continue
-			}
-			byThothOSID[up.ID] = adoptee
+		row, counted := owned[up.ID], &res.OIDsUpdated
+		delete(owned, up.ID)
+		if row == nil {
+			row, counted = byOIDString[up.OID], &res.OIDsAdopted
 			delete(byOIDString, up.OID)
-			adopted++
+		}
+		if row == nil {
+			row, counted = &models.OID{}, &res.OIDsCreated
+		}
+		byThothOSID[up.ID] = row
+		if row.ID != "" && row.ThothOSID == up.ID && row.Name == up.OIDName && row.OID == up.OID && row.Description == up.Description {
 			continue
 		}
+		row.CompanyID, row.ThothOSID, row.OID, row.Name, row.Description = companyID, up.ID, up.OID, up.OIDName, up.Description
+		if err := tx.Save(row).Error; err != nil {
+			return nil, err
+		}
+		*counted++
+	}
+	for _, gone := range owned {
+		if err := tx.Delete(gone).Error; err != nil {
+			return nil, err
+		}
+		res.OIDsDeleted++
+	}
+	return byThothOSID, nil
+}
 
-		newOID := models.OID{
-			CompanyID:   companyID,
-			ThothOSID:   up.ID,
-			OID:         up.OID,
-			Name:        up.OIDName,
-			Description: up.Description,
-		}
-		if err := db.Create(&newOID).Error; err != nil {
-			warnings = append(warnings, "OID create "+up.OID+": "+err.Error())
-			continue
-		}
-		created++
+// pulledTemplate is an SNMP template of either version, with the login it uses.
+type pulledTemplate struct {
+	id, name, description, version string
+	login                          models.SNMPLogin
+	authProtocol, privProtocol     string
+	oidIDs                         []string
+}
+
+func pulledTemplates(config *thothos.MonitorConfig) []pulledTemplate {
+	var pulled []pulledTemplate
+	v2 := map[string]thothos.SNMPv2Community{}
+	for _, login := range config.SNMPv2Settings {
+		v2[login.ID] = login
+	}
+	for _, t := range config.SNMPv2Templates {
+		pulled = append(pulled, pulledTemplate{
+			id: t.ID, name: t.TemplateName, description: t.Description, version: "v2c", oidIDs: t.OIDIDs,
+			login: models.SNMPLogin{Community: v2[t.SNMPv2SettingID].ReadCommunity},
+		})
+	}
+	v3 := map[string]thothos.SNMPv3Community{}
+	for _, login := range config.SNMPv3Settings {
+		v3[login.ID] = login
+	}
+	for _, t := range config.SNMPv3Templates {
+		login := v3[t.SNMPv3SettingID]
+		pulled = append(pulled, pulledTemplate{
+			id: t.ID, name: t.TemplateName, description: t.Description, version: "v3", oidIDs: t.OIDIDs,
+			login:        models.SNMPLogin{Username: login.UserName, AuthPassword: login.AuthPassword, PrivPassword: login.EncryptionPassword},
+			authProtocol: login.AuthMethod, privProtocol: login.EncryptionMethod,
+		})
+	}
+	return pulled
+}
+
+// reconcileSNMPTemplates makes the templates that came from ThothOS what it says now,
+// each with its login and OIDs, and returns them by ThothOS id. Every device that uses
+// one that changed is rewired.
+func reconcileSNMPTemplates(tx *gorm.DB, config *thothos.MonitorConfig, companyID string, oids map[string]*models.OID, res *ApplyResult, live *rewiring) (map[string]*models.SNMPTemplate, error) {
+	var local []models.SNMPTemplate
+	if err := tx.Preload("OIDs").Where("thoth_os_id <> ''").Find(&local).Error; err != nil {
+		return nil, err
+	}
+	owned := make(map[string]*models.SNMPTemplate, len(local))
+	for i := range local {
+		owned[local[i].ThothOSID] = &local[i]
 	}
 
-	// Delete-propagation: remove local rows that ThothOS owns (non-empty
-	// ThothOSID) but that this successful pull did not return — the upstream
-	// OID was deleted. Rows adopted above now carry an upstream id that IS in
-	// upstreamIDs, so they are correctly skipped; locally-created rows (empty
-	// ThothOSID) are the proxy's own and are never deleted.
+	templates := map[string]*models.SNMPTemplate{}
+	for _, up := range pulledTemplates(config) {
+		row := owned[up.id]
+		delete(owned, up.id)
+		if row == nil {
+			row = &models.SNMPTemplate{ThothOSID: up.id}
+		}
+		templates[up.id] = row
+		before := *row
+		row.CompanyID, row.Name, row.Description, row.Version = companyID, up.name, up.description, up.version
+		// A key without the logins says nothing about them: one typed on this monitor stays.
+		if !config.Lacks("logins") {
+			row.SetLogin(up.login)
+			row.AuthProtocol, row.PrivProtocol = up.authProtocol, up.privProtocol
+		}
+		row.OIDs = nil
+		for _, id := range up.oidIDs {
+			if oid := oids[id]; oid != nil && !slices.ContainsFunc(row.OIDs, func(o models.OID) bool { return o.ID == oid.ID }) {
+				row.OIDs = append(row.OIDs, *oid)
+			}
+		}
+		if sameTemplate(&before, row) {
+			continue
+		}
+		wanted := row.OIDs
+		if err := tx.Omit(clause.Associations).Save(row).Error; err != nil {
+			return nil, err
+		}
+		if err := tx.Model(row).Omit("OIDs.*").Association("OIDs").Replace(wanted); err != nil {
+			return nil, err
+		}
+		if err := live.usersOf(tx, row.ID); err != nil {
+			return nil, err
+		}
+		res.SNMPTemplatesSaved++
+	}
+
+	for _, gone := range owned {
+		if err := live.usersOf(tx, gone.ID); err != nil {
+			return nil, err
+		}
+		// For good, with its login: a row that is only marked deleted would keep that.
+		if err := tx.Unscoped().Model(&models.Device{}).Where("snmp_template_id = ?", gone.ID).Update("snmp_template_id", nil).Error; err != nil {
+			return nil, err
+		}
+		if err := tx.Model(gone).Association("OIDs").Clear(); err != nil {
+			return nil, err
+		}
+		if err := tx.Unscoped().Delete(gone).Error; err != nil {
+			return nil, err
+		}
+		res.SNMPTemplatesDeleted++
+	}
+	return templates, nil
+}
+
+func sameTemplate(a, b *models.SNMPTemplate) bool {
+	byID := func(x, y models.OID) int { return cmp.Compare(x.ID, y.ID) }
+	return a.ID == b.ID && a.ID != "" && a.CompanyID == b.CompanyID && a.Name == b.Name && a.Description == b.Description &&
+		a.Version == b.Version && a.Login() == b.Login() && a.AuthProtocol == b.AuthProtocol && a.PrivProtocol == b.PrivProtocol &&
+		slices.EqualFunc(slices.SortedFunc(slices.Values(a.OIDs), byID), slices.SortedFunc(slices.Values(b.OIDs), byID),
+			func(x, y models.OID) bool { return x.ID == y.ID && x.OID == y.OID && x.Name == y.Name })
+}
+
+// followedColumns are the fields of a device that ThothOS decides.
+var followedColumns = []string{
+	"CompanyID", "Hostname", "IPAddress", "Status", "ICMPEnabled", "ICMPInterval", "PingTimeout", "PingCount", "LossLimit",
+	"SNMPEnabled", "SNMPTemplateID", "SNMPInterval", "SNMPTimeout", "SNMPRetries", "ThothOSID", "Adopted",
+}
+
+// reconcileDevices makes the devices that came from ThothOS what it says now. A device
+// that was made on this monitor at the same address is adopted rather than polled twice,
+// and let go again, not deleted, when ThothOS no longer watches it.
+func reconcileDevices(tx *gorm.DB, config *thothos.MonitorConfig, companyID string, templates map[string]*models.SNMPTemplate, res *ApplyResult, live *rewiring) error {
+	var local []models.Device
+	if err := tx.Order("created_at").Find(&local).Error; err != nil {
+		return err
+	}
+	owned := make(map[string]*models.Device)
+	byAddress := make(map[string]*models.Device) // the first one made here at each address
 	for i := range local {
 		row := &local[i]
-		if row.ThothOSID == "" {
-			continue // proxy's own row — not ThothOS-owned, never delete
+		if row.ThothOSID != "" {
+			owned[row.ThothOSID] = row
+		} else if _, seen := byAddress[deviceevents.Canonical(row.IPAddress)]; !seen {
+			byAddress[deviceevents.Canonical(row.IPAddress)] = row
 		}
-		if upstreamIDs[row.ThothOSID] {
-			continue // still present upstream
+	}
+
+	for _, up := range config.Devices {
+		row := owned[up.ID]
+		delete(owned, up.ID)
+		if row == nil {
+			if row = byAddress[deviceevents.Canonical(up.Address)]; row != nil {
+				delete(byAddress, deviceevents.Canonical(up.Address))
+				row.Adopted = true
+			}
 		}
-		if err := db.Delete(row).Error; err != nil {
-			warnings = append(warnings, "OID delete "+row.ThothOSID+": "+err.Error())
+		counted := &res.DevicesUpdated
+		if row == nil {
+			// Created first: the columns' own defaults would turn an "off" into an "on".
+			row = &models.Device{CompanyID: companyID, Hostname: up.Name, IPAddress: up.Address, Status: "unknown"}
+			if err := tx.Create(row).Error; err != nil {
+				return err
+			}
+			counted = &res.DevicesAdded
+		}
+		before := followedOf(row)
+		followDevice(row, companyID, up, templates, config)
+		if followedOf(row) == before {
 			continue
 		}
-		deleted++
+		*counted++
+		if err := tx.Model(row).Select(followedColumns).Updates(row).Error; err != nil {
+			return err
+		}
+		live.device(row.ID)
 	}
 
-	return adopted, created, updated, deleted, warnings
+	// Gone from ThothOS, unless a part is missing that says which devices there are.
+	if config.Lacks("icmp") || config.Lacks("ipam") || config.Lacks("inventory") || config.Lacks("snmp") {
+		return nil
+	}
+	for _, gone := range owned {
+		if gone.Adopted {
+			gone.ThothOSID, gone.Adopted = "", false
+			gone.PingTimeout, gone.PingCount, gone.LossLimit = 0, 0, 0
+			gone.SNMPInterval, gone.SNMPTimeout, gone.SNMPRetries = 0, 0, 0
+			if err := tx.Model(gone).Select(followedColumns).Updates(gone).Error; err != nil {
+				return err
+			}
+			live.device(gone.ID)
+		} else {
+			if err := tx.Delete(gone).Error; err != nil {
+				return err
+			}
+			live.removed = append(live.removed, gone.ID)
+		}
+		res.DevicesRemoved++
+	}
+	return nil
 }
 
-// persistSNMPTemplates upserts ThothOS SNMPv2/v3 monitoring templates into the
-// local snmp_templates table keyed by ThothOS id. Credentials are NOT
-// down-synced (they live in the separate ThothOS SNMP community settings and on
-// the operator side), so only identity/description/version are mirrored — enough
-// to make the template addressable locally and survive a ThothOS outage.
-func persistSNMPTemplates(db *gorm.DB, client *thothos.Client, companyID string) (persisted int, warnings []string) {
-	if v2, err := client.GetSNMPv2Templates(); err != nil {
-		warnings = append(warnings, "SNMPv2 templates pull: "+err.Error())
-	} else {
-		for _, t := range v2 {
-			if upsertSNMPTemplate(db, companyID, t.ID, t.TemplateName, t.Description, "v2c") {
-				persisted++
-			} else {
-				warnings = append(warnings, "SNMPv2 template persist "+t.ID+" failed")
-			}
-		}
-	}
-
-	if v3, err := client.GetSNMPv3Templates(); err != nil {
-		warnings = append(warnings, "SNMPv3 templates pull: "+err.Error())
-	} else {
-		for _, t := range v3 {
-			if upsertSNMPTemplate(db, companyID, t.ID, t.TemplateName, t.Description, "v3") {
-				persisted++
-			} else {
-				warnings = append(warnings, "SNMPv3 template persist "+t.ID+" failed")
-			}
-		}
-	}
-
-	return persisted, warnings
+// followed is what ThothOS decides about a device, to tell whether anything changed.
+type followed struct {
+	companyID, hostname, address, status, thothosID, template string
+	adopted, icmp, snmp                                       bool
+	icmpInterval, pingTimeout, pingCount                      int
+	snmpInterval, snmpTimeout, snmpRetries                    int
+	lossLimit                                                 float64
 }
 
-// upsertSNMPTemplate creates or updates one local SNMP template by ThothOS id.
-// Returns true if the row was successfully persisted (created or updated).
-func upsertSNMPTemplate(db *gorm.DB, companyID, thothosID, name, description, version string) bool {
-	if thothosID == "" {
-		return false
+func followedOf(d *models.Device) followed {
+	f := followed{
+		companyID: d.CompanyID, hostname: d.Hostname, address: d.IPAddress, status: d.Status, thothosID: d.ThothOSID,
+		adopted: d.Adopted, icmp: d.ICMPEnabled, snmp: d.SNMPEnabled,
+		icmpInterval: d.ICMPInterval, pingTimeout: d.PingTimeout, pingCount: d.PingCount, lossLimit: d.LossLimit,
+		snmpInterval: d.SNMPInterval, snmpTimeout: d.SNMPTimeout, snmpRetries: d.SNMPRetries,
 	}
-	var existing models.SNMPTemplate
-	err := db.Where(&models.SNMPTemplate{ThothOSID: thothosID}).First(&existing).Error
-	if err == nil {
-		existing.Name = name
-		existing.Description = description
-		existing.Version = version
-		if saveErr := db.Save(&existing).Error; saveErr != nil {
-			log.Warn().Err(saveErr).Str("thothosId", thothosID).Msg("Failed to update local SNMP template")
-			return false
-		}
-		return true
+	if d.SNMPTemplateID != nil {
+		f.template = *d.SNMPTemplateID
 	}
-	if err != gorm.ErrRecordNotFound {
-		log.Warn().Err(err).Str("thothosId", thothosID).Msg("Failed to read local SNMP template")
-		return false
-	}
-
-	tmpl := models.SNMPTemplate{
-		CompanyID:   companyID,
-		ThothOSID:   thothosID,
-		Name:        name,
-		Description: description,
-		Version:     version,
-	}
-	if createErr := db.Create(&tmpl).Error; createErr != nil {
-		log.Warn().Err(createErr).Str("thothosId", thothosID).Msg("Failed to create local SNMP template")
-		return false
-	}
-	return true
+	return f
 }
 
-// applyPollingIntervals pushes the effective polling cadence from ThothOS
-// polling templates into the LIVE collectors. The MOST aggressive (smallest)
-// interval across templates wins — freshest monitoring — floored at
-// minPollInterval. Returns the applied seconds for honest reporting; a zero
-// means "no template frequency found, collector default unchanged".
-func applyPollingIntervals(client *thothos.Client, icmpPolling []thothos.ICMPPollingTemplate) (icmpSecs, snmpSecs, pingTimeoutSecs int, warnings []string) {
-	var icmpInterval, pingTimeout time.Duration
-	for _, t := range icmpPolling {
-		d := icmpTemplateInterval(t)
-		if d <= 0 {
-			continue
+// followDevice sets what ThothOS says about a device. What it leaves out of an adopted
+// one stays as it was set on this monitor.
+func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice, templates map[string]*models.SNMPTemplate, config *thothos.MonitorConfig) {
+	row.CompanyID, row.ThothOSID, row.Hostname, row.IPAddress = companyID, up.ID, up.Name, up.Address
+	switch {
+	case up.Ping != nil:
+		row.ICMPEnabled = true
+		row.ICMPInterval = max(seconds(up.Ping.IntervalSeconds), minPollSeconds)
+		if up.Ping.IntervalSeconds == nil {
+			row.ICMPInterval = 60
 		}
-		if icmpInterval == 0 || d < icmpInterval {
-			icmpInterval = d
-			if t.Timeout > 0 {
-				pingTimeout = time.Duration(t.Timeout) * time.Second
-			}
+		row.PingTimeout = seconds(up.Ping.TimeoutSeconds)
+		row.PingCount = 0
+		if up.Ping.Retries != nil {
+			row.PingCount = 1 + seconds(up.Ping.Retries) // the first try and each one after it
 		}
+		row.LossLimit = 0
+		if up.Limits.PacketLossPct != nil {
+			row.LossLimit = *up.Limits.PacketLossPct
+		}
+	case !row.Adopted:
+		row.ICMPEnabled = false
 	}
-
-	var snmpInterval time.Duration
-	consider := func(freq int, pf thothos.TimeInterval) {
-		d := intervalToDuration(pf)
-		if d <= 0 && freq > 0 {
-			d = time.Duration(freq) * time.Second
+	switch {
+	case config.Lacks("snmp"):
+	case up.SNMP != nil && templates[up.SNMP.TemplateID] != nil:
+		row.SNMPEnabled = true
+		row.SNMPTemplateID = &templates[up.SNMP.TemplateID].ID
+		row.SNMPInterval = 0
+		if up.SNMP.IntervalSeconds != nil {
+			row.SNMPInterval = max(seconds(up.SNMP.IntervalSeconds), minPollSeconds)
 		}
-		if d <= 0 {
-			return
-		}
-		if snmpInterval == 0 || d < snmpInterval {
-			snmpInterval = d
-		}
+		row.SNMPTimeout, row.SNMPRetries = seconds(up.SNMP.TimeoutSeconds), seconds(up.SNMP.Retries)
+	case !row.Adopted:
+		row.SNMPEnabled, row.SNMPTemplateID = false, nil
 	}
-	if tmpls, err := client.GetSNMPv2PollingTemplates(); err != nil {
-		warnings = append(warnings, "SNMPv2 polling templates: "+err.Error())
-	} else {
-		for _, t := range tmpls {
-			consider(t.Frequency, t.PollingFrequency)
-		}
-	}
-	if tmpls, err := client.GetSNMPv3PollingTemplates(); err != nil {
-		warnings = append(warnings, "SNMPv3 polling templates: "+err.Error())
-	} else {
-		for _, t := range tmpls {
-			consider(t.Frequency, t.PollingFrequency)
-		}
-	}
-
-	lc := GetCollectors()
-	if icmpInterval > 0 {
-		icmpInterval = clampInterval(icmpInterval)
-		if lc != nil && lc.ICMP != nil {
-			lc.ICMP.SetInterval(icmpInterval)
-			if pingTimeout > 0 {
-				lc.ICMP.SetPingParams(0, pingTimeout)
-			}
-		}
-		icmpSecs = int(icmpInterval / time.Second)
-	}
-	if snmpInterval > 0 {
-		snmpInterval = clampInterval(snmpInterval)
-		if lc != nil && lc.SNMP != nil {
-			lc.SNMP.SetInterval(snmpInterval)
-		}
-		snmpSecs = int(snmpInterval / time.Second)
-	}
-	if pingTimeout > 0 {
-		pingTimeoutSecs = int(pingTimeout / time.Second)
-	}
-	return icmpSecs, snmpSecs, pingTimeoutSecs, warnings
+	normalizeDeviceStatus(row)
 }
 
-// applyLossThreshold pushes the packet-loss down-threshold from the ThothOS ICMP
-// monitoring templates into the LIVE ICMP collector. The MOST sensitive (smallest
-// positive, in (0,100]) threshold across templates wins — earliest degradation
-// detection — mirroring the "most aggressive interval wins" policy. Returns the
-// applied percentage (0 = no template threshold found, collector default kept).
-//
-// Before this, the ThothOS icmpLossThreshold field had no enforcement point at
-// all: the poller only knew binary up/down and discarded packet loss entirely.
-func applyLossThreshold(tmpls []thothos.ICMPMonitoringTemplate) float64 {
-	var best float64
-	for _, t := range tmpls {
-		v := t.ICMPLossThreshold
-		if v <= 0 || v > 100 {
-			continue
-		}
-		if best == 0 || v < best {
-			best = v
-		}
-	}
-	if best <= 0 {
+// seconds rounds up: a part of a second is never none at all.
+func seconds(value *float64) int {
+	if value == nil || !(*value > 0) {
 		return 0
 	}
-	if lc := GetCollectors(); lc != nil && lc.ICMP != nil {
-		lc.ICMP.SetLossThreshold(best)
-	}
-	return best
+	return int(math.Ceil(min(*value, math.MaxInt32)))
 }
 
-// icmpTemplateInterval derives the poll interval from an ICMP polling template,
-// preferring the structured pollingFrequency, then the flat frequency seconds.
-func icmpTemplateInterval(t thothos.ICMPPollingTemplate) time.Duration {
-	if d := intervalToDuration(t.PollingFrequency); d > 0 {
-		return d
+// usePolicies hands the device messages what ThothOS says about each address: how long it
+// must be down and its limits. An address without a time of its own gets the shortest
+// that any polling template sets.
+func usePolicies(config *thothos.MonitorConfig) {
+	tracker := getDeviceEvents()
+	if tracker == nil || config.Lacks("icmp") {
+		return
 	}
-	if t.Frequency > 0 {
-		return time.Duration(t.Frequency) * time.Second
+	var fallbackWait time.Duration
+	for _, polling := range config.ICMPPollingTemplates {
+		if wait := polling.DowntimeTrigger.Duration(); wait > 0 && (fallbackWait == 0 || wait < fallbackWait) {
+			fallbackWait = wait
+		}
 	}
-	return 0
+	policies := make(map[string]deviceevents.Policy, len(config.Devices))
+	for _, device := range config.Devices {
+		policy := deviceevents.Policy{LatencyLimitMs: device.Limits.LatencyMs, LossLimitPct: device.Limits.PacketLossPct}
+		if after := device.Limits.DownAfterSeconds; after != nil {
+			policy.Wait = time.Duration(*after * float64(time.Second))
+		}
+		policies[device.Address] = policy
+	}
+	tracker.SetPolicies(policies, fallbackWait)
 }
 
-// intervalToDuration converts a ThothOS TimeInterval to a Duration.
-func intervalToDuration(ti thothos.TimeInterval) time.Duration {
-	return time.Duration(ti.Days)*24*time.Hour +
-		time.Duration(ti.Hours)*time.Hour +
-		time.Duration(ti.Minutes)*time.Minute +
-		time.Duration(ti.Seconds)*time.Second
+// UseStoredConfig puts the monitor's copy of the settings back to work after a start.
+// The devices, logins and OIDs are read from their own rows with every other device.
+func UseStoredConfig(db *gorm.DB) {
+	stored, err := loadThothOSCopy(db)
+	if err != nil || stored == nil {
+		return
+	}
+	var config thothos.MonitorConfig
+	if err := json.Unmarshal([]byte(stored.Config), &config); err != nil {
+		log.Error().Err(err).Msg("The stored settings from ThothOS can't be read; they are pulled again")
+		return
+	}
+	usePolicies(&config)
+	log.Info().Str("version", stored.Version).Time("takenAt", stored.TakenAt).Time("confirmedAt", stored.ConfirmedAt).
+		Msg("Using the stored settings from ThothOS")
 }
 
-// clampInterval floors an interval at minPollInterval.
-func clampInterval(d time.Duration) time.Duration {
-	if d < minPollInterval {
-		return minPollInterval
+// forgetLogins deletes every login that came from ThothOS and asks for the settings anew
+// at the next connection. The rest of the copy stays, and so does every ping.
+func forgetLogins(db *gorm.DB) error {
+	applyMu.Lock()
+	defer applyMu.Unlock()
+	var live rewiring
+	err := db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.ThothOSCopy{}).Where("id = 1").
+			Updates(map[string]interface{}{"version": "", "logins_deleted_at": time.Now()}).Error; err != nil {
+			return err
+		}
+		var templates []models.SNMPTemplate
+		if err := tx.Unscoped().Where("thoth_os_id <> ''").Find(&templates).Error; err != nil {
+			return err
+		}
+		for i := range templates {
+			templates[i].SetLogin(models.SNMPLogin{})
+			if err := tx.Unscoped().Omit(clause.Associations).Save(&templates[i]).Error; err != nil {
+				return err
+			}
+			if err := live.usersOf(tx, templates[i].ID); err != nil {
+				return err
+			}
+		}
+		return live.load(tx)
+	})
+	if err != nil {
+		return fmt.Errorf("deleting the device logins: %w", err)
 	}
-	return d
+	live.follow(db)
+	return nil
+}
+
+// rewiring is what the live collectors have to follow once the rows are written.
+type rewiring struct {
+	changed map[string]bool
+	devices []models.Device
+	removed []string
+}
+
+func (r *rewiring) device(id string) {
+	if r.changed == nil {
+		r.changed = map[string]bool{}
+	}
+	r.changed[id] = true
+}
+
+// usersOf adds the devices that a template polls.
+func (r *rewiring) usersOf(tx *gorm.DB, templateID string) error {
+	var ids []string
+	if err := tx.Model(&models.Device{}).Where("snmp_template_id = ?", templateID).Pluck("id", &ids).Error; err != nil {
+		return err
+	}
+	for _, id := range ids {
+		r.device(id)
+	}
+	return nil
+}
+
+// load reads the changed devices as they are now, so that following can't fail halfway.
+func (r *rewiring) load(tx *gorm.DB) error {
+	ids := make([]string, 0, len(r.changed))
+	for id := range r.changed {
+		ids = append(ids, id)
+	}
+	for some := range slices.Chunk(ids, 500) { // SQLite bounds the values of one statement
+		var devices []models.Device
+		if err := tx.Preload("SNMPTemplate.OIDs").Where("id IN ?", some).Find(&devices).Error; err != nil {
+			return err
+		}
+		r.devices = append(r.devices, devices...)
+	}
+	return nil
+}
+
+func (r *rewiring) follow(db *gorm.DB) {
+	for _, id := range r.removed {
+		unwireDeviceFromCollectors(id)
+	}
+	for i := range r.devices {
+		device := &r.devices[i]
+		unwireDeviceFromCollectors(device.ID)
+		wireDeviceIntoCollectors(db, device)
+		// Watched only with a login that is gone: how it was says nothing about now.
+		if !device.ICMPEnabled && !device.SNMPTemplate.HasLogin() && device.Status != "unknown" {
+			if err := db.Model(device).Update("status", "unknown").Error; err != nil {
+				log.Error().Err(err).Str("device", device.Hostname).Msg("Failed to set a device that is no longer polled to unknown")
+			}
+		}
+	}
 }
 
 // stampLastConfigSync best-effort records the last successful config apply on
@@ -474,17 +613,22 @@ func stampLastConfigSync(db *gorm.DB) {
 }
 
 // logApplyResult emits a single structured line summarising an apply run.
-func logApplyResult(phase string, res ApplyResult) {
+func logApplyResult(res ApplyResult) {
+	if res.Unchanged {
+		log.Info().Str("version", res.Version).Msg("The settings from ThothOS have not changed")
+		return
+	}
 	log.Info().
-		Str("phase", phase).
+		Str("version", res.Version).
 		Int("oidsAdopted", res.OIDsAdopted).
 		Int("oidsCreated", res.OIDsCreated).
 		Int("oidsUpdated", res.OIDsUpdated).
 		Int("oidsDeleted", res.OIDsDeleted).
-		Int("snmpTemplatesPersisted", res.SNMPTemplatesPersisted).
-		Int("icmpIntervalSeconds", res.ICMPIntervalSeconds).
-		Int("snmpIntervalSeconds", res.SNMPIntervalSeconds).
-		Float64("icmpLossThreshold", res.ICMPLossThreshold).
-		Int("warnings", len(res.Warnings)).
-		Msg("ThothOS config applied")
+		Int("snmpTemplatesSaved", res.SNMPTemplatesSaved).
+		Int("snmpTemplatesDeleted", res.SNMPTemplatesDeleted).
+		Int("devicesAdded", res.DevicesAdded).
+		Int("devicesUpdated", res.DevicesUpdated).
+		Int("devicesRemoved", res.DevicesRemoved).
+		Strs("warnings", res.Warnings).
+		Msg("Took over the settings from ThothOS")
 }

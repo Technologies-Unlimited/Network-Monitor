@@ -72,7 +72,8 @@ func collectorHealth() CollectorHealth {
 // its enabled protocols, mirroring database.LoadDevicesIntoCollectors so a
 // runtime-created device is polled immediately. Safe (no-op) when no collectors
 // are wired. If the device's SNMP template isn't already loaded, it is fetched
-// so the SNMP collector has the credentials/OIDs it needs.
+// so the SNMP collector has the credentials/OIDs it needs. One without a login is not
+// polled: it would not answer, and look down.
 func wireDeviceIntoCollectors(db *gorm.DB, device *models.Device) {
 	lc := GetCollectors()
 	if lc == nil {
@@ -92,7 +93,7 @@ func wireDeviceIntoCollectors(db *gorm.DB, device *models.Device) {
 				device.SNMPTemplate = &tmpl
 			}
 		}
-		if device.SNMPTemplate != nil {
+		if device.SNMPTemplate.HasLogin() {
 			lc.SNMP.AddDevice(device, device.SNMPTemplate)
 		}
 	}

@@ -48,7 +48,8 @@ func Initialize() (*gorm.DB, error) {
 	// Connect to SQLite database (using pure-Go driver)
 	// busy_timeout: a hundred pings finish at once, and SQLite lets one of them
 	// write at a time. Without it the others fail instead of waiting their turn.
-	dsn := fmt.Sprintf("%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)", dbPath)
+	// secure_delete: a login that was deleted or replaced is wiped from the file too.
+	dsn := fmt.Sprintf("%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)", dbPath)
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		Logger:                 gormLogger,
 		SkipDefaultTransaction: true,

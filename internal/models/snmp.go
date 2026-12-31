@@ -55,11 +55,17 @@ func (s *SNMPTemplate) SetLogin(l SNMPLogin) {
 	s.Community, s.Username, s.AuthPassword, s.PrivPassword = l.Community, l.Username, l.AuthPassword, l.PrivPassword
 }
 
+// HasLogin reports whether there is a login to poll with. Without one a device would
+// not answer, and look down.
+func (s *SNMPTemplate) HasLogin() bool {
+	return s != nil && s.Login() != SNMPLogin{}
+}
+
 // MarshalJSON leaves the login out of every answer and export, and says instead that
 // one is saved. A form that sends the template back without one keeps it.
 func (s SNMPTemplate) MarshalJSON() ([]byte, error) {
 	type plain SNMPTemplate
-	saved := s.Login() != SNMPLogin{}
+	saved := s.HasLogin()
 	s.SetLogin(SNMPLogin{})
 	return json.Marshal(struct {
 		plain

@@ -17,8 +17,8 @@ var sealedColumns = []struct {
 }
 
 // sealStoredSecrets encrypts, once, what an older version stored in plain text, and
-// brings what another key sealed under the current one. A login that no key opens is
-// of no use: ThothOS is asked for its settings, logins included, again.
+// brings what another key sealed under the current one. When no key opens a login, those
+// that came from ThothOS are dropped and it is asked for its settings again.
 func sealStoredSecrets(db *gorm.DB) error {
 	resealed, lost := 0, 0
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -52,6 +52,10 @@ func sealStoredSecrets(db *gorm.DB) error {
 		}
 		if lost == 0 {
 			return nil
+		}
+		if err := tx.Table("snmp_templates").Where("thoth_os_id <> ''").
+			Updates(map[string]any{"community": "", "username": "", "auth_password": "", "priv_password": ""}).Error; err != nil {
+			return err
 		}
 		return tx.Model(&models.ThothOSCopy{}).Where("version <> ''").Update("version", "").Error
 	})

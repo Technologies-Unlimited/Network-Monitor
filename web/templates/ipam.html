@@ -7,6 +7,7 @@
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
     <link rel="stylesheet" href="/static/style.css">
     <script src="/static/theme.js"></script>
+    <script src="/static/thothos-settings.js"></script>
     <style>
         .tabs {
             display: flex;
@@ -323,6 +324,7 @@
             <div id="connection-status" class="connection-status disconnected">
                 <div class="status-dot disconnected"></div>
                 <span id="connection-text">Checking ThothOS connection...</span>
+                <span id="settings-age" style="color: var(--text-secondary);"></span>
                 <button id="sync-btn" class="btn btn-primary sync-btn" onclick="syncIPAMData()" style="margin-left: auto;">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m0 0a9 9 0 0 1 9-9m-9 9a9 9 0 0 0 9 9"/>
@@ -465,7 +467,7 @@
         }
 
         // Update connection status UI
-        function updateConnectionStatus(connected, companyId) {
+        function updateConnectionStatus(connected, companyId, settings) {
             const statusEl = document.getElementById('connection-status');
             const dotEl = statusEl.querySelector('.status-dot');
             const textEl = document.getElementById('connection-text');
@@ -483,6 +485,7 @@
                 dotEl.classList.add('disconnected');
                 textEl.textContent = 'Not connected to ThothOS. Configure in Settings.';
             }
+            document.getElementById('settings-age').textContent = settingsAge(settings);
         }
 
         // Render supernets
@@ -773,7 +776,7 @@
                 }
 
                 ipamData = data.data;
-                updateConnectionStatus(data.isConnected, data.companyId);
+                updateConnectionStatus(data.isConnected, data.companyId, data.settings);
                 updateMetrics(ipamData);
 
                 renderSupernets(ipamData?.supernets);

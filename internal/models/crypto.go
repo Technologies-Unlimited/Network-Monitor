@@ -254,9 +254,7 @@ func envelope(s string) (payload []byte, sealed bool) {
 	return payload, err == nil && len(payload) > nonceAndTag
 }
 
-// CryptoKeyConfigured reports whether a field-encryption key is set. main.go
-// logs a one-time warning at startup if this returns false so operators
-// aren't surprised by plaintext secrets on disk.
+// CryptoKeyConfigured reports whether a field-encryption key is set.
 func CryptoKeyConfigured() bool {
 	keys, _ := loadFieldCrypto()
 	return len(keys) > 0

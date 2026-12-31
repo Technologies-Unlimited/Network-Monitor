@@ -206,6 +206,8 @@ func runServer(cmd *cobra.Command, args []string) {
 		return ""
 	})
 	api.SetDeviceEvents(deviceEvents)
+	// Until ThothOS answers, and while it can't be reached, the settings it gave last count.
+	api.UseStoredConfig(db)
 
 	// Initialize server
 	srv := server.New(db)
@@ -301,15 +303,6 @@ func runServer(cmd *cobra.Command, args []string) {
 		Str("buildTime", buildTime).
 		Msg("Network Monitor server build info")
 
-	// Warn loudly if no encryption key is configured for at-rest secrets —
-	// the field-level cipher falls back to plaintext to keep first-run
-	// installs working, but operators should set NETWORK_MONITOR_SECRET_KEY.
-	if !models.CryptoKeyConfigured() {
-		log.Warn().Msgf(
-			"%s is not set; ProxyConfig API key and SNMP credentials will be stored UNENCRYPTED",
-			models.NETWORK_MONITOR_SECRET_KEY_ENV)
-	}
-
 	// Build the metrics registry, then the per-protocol collectors, then a
 	// supervisor that runs both. Without this, the alert engine has no real
 	// data to evaluate against and Prometheus /metrics is empty.
@@ -317,6 +310,7 @@ func runServer(cmd *cobra.Command, args []string) {
 	icmpCollector := icmp.NewCollector(metricsRegistry, db)
 	icmpCollector.SetObserver(deviceEvents)
 	snmpCollector := snmp.NewCollector(metricsRegistry, db)
+	snmpCollector.SetObserver(deviceEvents)
 	collectors := collector.New(icmpCollector, snmpCollector)
 
 	// Publish the collectors to the API package so device create/update/delete

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"net/http"
 	"path/filepath"
 
@@ -32,159 +33,98 @@ func RegisterMonitorRoutes(router *gin.RouterGroup, srv *server.Server) {
 	monitor := router.Group("/monitor")
 	{
 		monitor.GET("", getMonitoringData(srv))
-		monitor.GET("/icmp/monitoring", getICMPMonitoringTemplates(srv))
-		monitor.GET("/icmp/polling", getICMPPollingTemplates(srv))
-		monitor.GET("/snmp/oids", getOIDs(srv))
-		monitor.GET("/snmp/v2/communities", getSNMPv2Communities(srv))
-		monitor.GET("/snmp/v3/communities", getSNMPv3Communities(srv))
-		monitor.GET("/snmp/v2/templates", getSNMPv2Templates(srv))
-		monitor.GET("/snmp/v3/templates", getSNMPv3Templates(srv))
-		monitor.GET("/snmp/v2/polling", getSNMPv2PollingTemplates(srv))
-		monitor.GET("/snmp/v3/polling", getSNMPv3PollingTemplates(srv))
-		monitor.POST("/sync", syncMonitoringData(srv))
+		monitor.GET("/icmp/monitoring", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.ICMPTemplates} }))
+		monitor.GET("/icmp/polling", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.ICMPPollingTemplates} }))
+		monitor.GET("/snmp/oids", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"oids": c.OIDs} }))
+		monitor.GET("/snmp/v2/templates", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.SNMPv2Templates} }))
+		monitor.GET("/snmp/v3/templates", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.SNMPv3Templates} }))
+		monitor.GET("/snmp/v2/polling", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.SNMPv2PollingTemplates} }))
+		monitor.GET("/snmp/v3/polling", fromConfig(srv, func(c *thothos.MonitorConfig) gin.H { return gin.H{"templates": c.SNMPv3PollingTemplates} }))
+		monitor.POST("/sync", syncFromThothOS(srv))
 	}
 }
 
-// getMonitoringData returns all monitoring configuration from ThothOS
+// getMonitoringData returns all monitoring configuration: the monitor's own copy of what
+// ThothOS has set up, and the OIDs of the Zabbix templates that came with the monitor.
 func getMonitoringData(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		// Check if connected to ThothOS
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error":       "Not connected to ThothOS",
-				"isConnected": false,
-			})
-			return
+	return fromConfig(srv, func(pulled *thothos.MonitorConfig) gin.H {
+		config := MonitoringConfig{
+			ICMPMonitoringTemplates: pulled.ICMPTemplates,
+			ICMPPollingTemplates:    pulled.ICMPPollingTemplates,
+			OIDs:                    pulled.OIDs,
+			SNMPv2Communities:       pulled.SNMPv2Settings,
+			SNMPv3Communities:       pulled.SNMPv3Settings,
+			SNMPv2Templates:         pulled.SNMPv2Templates,
+			SNMPv3Templates:         pulled.SNMPv3Templates,
+			SNMPv2PollingTemplates:  pulled.SNMPv2PollingTemplates,
+			SNMPv3PollingTemplates:  pulled.SNMPv3PollingTemplates,
 		}
-
-		// Get ThothOS client
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			log.Error().Err(err).Msg("Failed to create ThothOS client")
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS: " + err.Error(),
-			})
-			return
-		}
-
-		// Fetch all monitoring templates
-		config := MonitoringConfig{}
-		var fetchErrors []string
 
 		// Load Zabbix template OIDs from local templates directory
-		templatesDir := filepath.Join(".", "templates", "snmp")
-		templateList, err := templates.ScanTemplatesDirectory(templatesDir)
+		templateList, err := templates.ScanTemplatesDirectory(filepath.Join(".", "templates", "snmp"))
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to scan Zabbix templates directory")
-			fetchErrors = append(fetchErrors, "Zabbix templates: "+err.Error())
-		} else {
-			config.ZabbixTemplates = templateList
-			// Collect all OIDs from templates and deduplicate
-			var allOIDs []templates.ParsedOID
-			for _, t := range templateList {
-				allOIDs = append(allOIDs, t.OIDs...)
+			return gin.H{"data": config, "warnings": []string{"Zabbix templates: " + err.Error()}}
+		}
+		config.ZabbixTemplates = templateList
+		// Collect all OIDs from templates and deduplicate
+		var allOIDs []templates.ParsedOID
+		for _, t := range templateList {
+			allOIDs = append(allOIDs, t.OIDs...)
+		}
+		config.ZabbixTemplateOIDs = templates.DeduplicateOIDs(allOIDs)
+		return gin.H{"data": config}
+	})
+}
+
+// fromConfig answers from the monitor's own copy of its settings, so a page works while
+// ThothOS can't be reached, and says how old the copy is. The copy holds no login.
+func fromConfig(srv *server.Server, answer func(*thothos.MonitorConfig) gin.H) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		auth := middleware.GetGlobalAuthContext()
+		stored, err := loadThothOSCopy(srv.DB)
+		var config thothos.MonitorConfig
+		if err == nil && stored != nil {
+			err = json.Unmarshal([]byte(stored.Config), &config)
+		}
+		if err != nil {
+			log.Error().Err(err).Msg("The stored settings from ThothOS can't be read")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "The settings stored on this monitor can't be read"})
+			return
+		}
+		if stored == nil || auth != nil && auth.CompanyID != stored.CompanyID {
+			message := "Not connected to ThothOS"
+			if auth != nil {
+				message = "The settings from ThothOS have not arrived yet"
 			}
-			config.ZabbixTemplateOIDs = templates.DeduplicateOIDs(allOIDs)
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": message, "isConnected": auth != nil})
+			return
 		}
-
-		// Fetch ICMP Monitoring Templates
-		icmpMonitoring, err := client.GetICMPMonitoringTemplates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch ICMP monitoring templates")
-			fetchErrors = append(fetchErrors, "ICMP monitoring: "+err.Error())
-		} else {
-			config.ICMPMonitoringTemplates = icmpMonitoring
+		if stored.LoginsDeletedAt != nil {
+			for i := range config.SNMPv2Settings {
+				config.SNMPv2Settings[i].Saved = false
+			}
+			for i := range config.SNMPv3Settings {
+				config.SNMPv3Settings[i].Saved = false
+			}
 		}
-
-		// Fetch ICMP Polling Templates
-		icmpPolling, err := client.GetICMPPollingTemplates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch ICMP polling templates")
-			fetchErrors = append(fetchErrors, "ICMP polling: "+err.Error())
-		} else {
-			config.ICMPPollingTemplates = icmpPolling
+		response := answer(&config)
+		response["isConnected"] = auth != nil
+		response["companyId"] = stored.CompanyID
+		response["settings"] = gin.H{
+			"version":         stored.Version,
+			"takenAt":         stored.TakenAt,
+			"confirmedAt":     stored.ConfirmedAt,
+			"loginsDeletedAt": stored.LoginsDeletedAt,
+			"missing":         config.Missing,
 		}
-
-		// Fetch OIDs
-		oids, err := client.GetOIDs()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch OIDs")
-			fetchErrors = append(fetchErrors, "OIDs: "+err.Error())
-		} else {
-			config.OIDs = oids
-		}
-
-		// Fetch SNMPv2 Communities
-		snmpv2Communities, err := client.GetSNMPv2Communities()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv2 communities")
-			fetchErrors = append(fetchErrors, "SNMPv2 Communities: "+err.Error())
-		} else {
-			config.SNMPv2Communities = snmpv2Communities
-		}
-
-		// Fetch SNMPv3 Communities
-		snmpv3Communities, err := client.GetSNMPv3Communities()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv3 communities")
-			fetchErrors = append(fetchErrors, "SNMPv3 Communities: "+err.Error())
-		} else {
-			config.SNMPv3Communities = snmpv3Communities
-		}
-
-		// Fetch SNMPv2 Templates
-		snmpv2, err := client.GetSNMPv2Templates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv2 templates")
-			fetchErrors = append(fetchErrors, "SNMPv2: "+err.Error())
-		} else {
-			config.SNMPv2Templates = snmpv2
-		}
-
-		// Fetch SNMPv3 Templates
-		snmpv3, err := client.GetSNMPv3Templates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv3 templates")
-			fetchErrors = append(fetchErrors, "SNMPv3: "+err.Error())
-		} else {
-			config.SNMPv3Templates = snmpv3
-		}
-
-		// Fetch SNMPv2 Polling Templates
-		snmpv2Polling, err := client.GetSNMPv2PollingTemplates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv2 polling templates")
-			fetchErrors = append(fetchErrors, "SNMPv2 Polling: "+err.Error())
-		} else {
-			config.SNMPv2PollingTemplates = snmpv2Polling
-		}
-
-		// Fetch SNMPv3 Polling Templates
-		snmpv3Polling, err := client.GetSNMPv3PollingTemplates()
-		if err != nil {
-			log.Warn().Err(err).Msg("Failed to fetch SNMPv3 polling templates")
-			fetchErrors = append(fetchErrors, "SNMPv3 Polling: "+err.Error())
-		} else {
-			config.SNMPv3PollingTemplates = snmpv3Polling
-		}
-
-		response := gin.H{
-			"isConnected": true,
-			"companyId":   authCtx.CompanyID,
-			"data":        config,
-		}
-
-		if len(fetchErrors) > 0 {
-			response["warnings"] = fetchErrors
-		}
-
 		c.JSON(http.StatusOK, response)
 	}
 }
 
-// getICMPMonitoringTemplates returns ICMP monitoring templates from ThothOS
-func getICMPMonitoringTemplates(srv *server.Server) gin.HandlerFunc {
+// syncFromThothOS asks ThothOS for the settings now, instead of at the next heartbeat, and
+// says what was taken over.
+func syncFromThothOS(srv *server.Server) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authCtx := middleware.GetGlobalAuthContext()
 		if authCtx == nil {
@@ -201,331 +141,17 @@ func getICMPMonitoringTemplates(srv *server.Server) gin.HandlerFunc {
 			})
 			return
 		}
+		client.SetProxyID(authCtx.ProxyID)
 
-		templates, err := client.GetICMPMonitoringTemplates()
+		result, err := syncConfig(srv.DB, client)
 		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch ICMP monitoring templates: " + err.Error(),
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error": "The settings could not be taken from ThothOS: " + err.Error(),
 			})
 			return
 		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// getICMPPollingTemplates returns ICMP polling templates from ThothOS
-func getICMPPollingTemplates(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		templates, err := client.GetICMPPollingTemplates()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch ICMP polling templates: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// getSNMPv2Templates returns SNMPv2 templates from ThothOS
-func getSNMPv2Templates(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		templates, err := client.GetSNMPv2Templates()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv2 templates: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// getSNMPv3Templates returns SNMPv3 templates from ThothOS
-func getSNMPv3Templates(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		templates, err := client.GetSNMPv3Templates()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv3 templates: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// getOIDs returns OIDs from ThothOS
-func getOIDs(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		oids, err := client.GetOIDs()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch OIDs: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"oids": oids,
-		})
-	}
-}
-
-// getSNMPv2Communities returns SNMPv2 communities from ThothOS
-func getSNMPv2Communities(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		communities, err := client.GetSNMPv2Communities()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv2 communities: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"communities": communities,
-		})
-	}
-}
-
-// getSNMPv3Communities returns SNMPv3 communities from ThothOS
-func getSNMPv3Communities(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		communities, err := client.GetSNMPv3Communities()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv3 communities: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"communities": communities,
-		})
-	}
-}
-
-// getSNMPv2PollingTemplates returns SNMPv2 polling templates from ThothOS
-func getSNMPv2PollingTemplates(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		templates, err := client.GetSNMPv2PollingTemplates()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv2 polling templates: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// getSNMPv3PollingTemplates returns SNMPv3 polling templates from ThothOS
-func getSNMPv3PollingTemplates(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		templates, err := client.GetSNMPv3PollingTemplates()
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch SNMPv3 polling templates: " + err.Error(),
-			})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{
-			"templates": templates,
-		})
-	}
-}
-
-// syncMonitoringData forces a pull AND apply of monitoring config from ThothOS.
-// Unlike the old handler — which fetched, logged "synced successfully", and
-// discarded everything — this runs the same apply step the background loop uses
-// (persist OIDs/templates into SQLite, retune the live collectors) and reports
-// HONEST counts of what was actually persisted/applied.
-func syncMonitoringData(srv *server.Server) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		authCtx := middleware.GetGlobalAuthContext()
-		if authCtx == nil {
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"error": "Not connected to ThothOS",
-			})
-			return
-		}
-
-		client, err := getThothOSClient(srv)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to connect to ThothOS",
-			})
-			return
-		}
-
-		result := applyConfigFromClient(srv.DB, client)
-		logApplyResult("monitor-sync", result)
-
-		response := gin.H{
-			"success": true,
-			"message": "Monitoring configuration pulled and applied",
-			"applied": gin.H{
-				"oidsAdopted":            result.OIDsAdopted,
-				"oidsCreated":            result.OIDsCreated,
-				"oidsUpdated":            result.OIDsUpdated,
-				"snmpTemplatesPersisted": result.SNMPTemplatesPersisted,
-				"icmpIntervalSeconds":    result.ICMPIntervalSeconds,
-				"snmpIntervalSeconds":    result.SNMPIntervalSeconds,
-				"pingTimeoutSeconds":     result.PingTimeoutSeconds,
-			},
-			// IPAM is fetched from ThothOS but served live, not persisted locally.
-			"ipamFetched": result.IPAMFetched,
-		}
-		if len(result.Warnings) > 0 {
-			response["warnings"] = result.Warnings
-		}
-
-		c.JSON(http.StatusOK, response)
+		logApplyResult(result)
+		c.JSON(http.StatusOK, gin.H{"success": true, "applied": result})
 	}
 }
 

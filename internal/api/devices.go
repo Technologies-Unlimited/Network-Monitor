@@ -45,6 +45,8 @@ func writeDeviceListHTML(c *gin.Context, srv *server.Server) {
 			return
 		}
 
+		connected := installedThothOSOrigin(srv.DB) != ""
+
 		// Build HTML table
 		html := `
 		<table style="width: 100%; border-collapse: collapse;">
@@ -88,6 +90,11 @@ func writeDeviceListHTML(c *gin.Context, srv *server.Server) {
 			// even after HTML-escaping.
 			jsID := jsStringEscape(device.ID)
 			jsHostname := jsStringEscape(device.Hostname)
+			change := `<button onclick="showEditDeviceForm('` + jsID + `')" class="btn btn-secondary" style="padding: 4px 8px; font-size: 12px; margin-right: 5px;">Edit</button>
+						<button onclick="deleteDevice('` + jsID + `', '` + jsHostname + `')" class="btn btn-secondary" style="padding: 4px 8px; font-size: 12px; background: var(--danger);">Delete</button>`
+			if connected && device.ThothOSID != "" {
+				change = `<span title="` + errFollowsThothOS + `" style="font-size: 12px; color: var(--text-secondary);">Set in ThothOS</span>`
+			}
 
 			html += `
 				<tr style="border-bottom: 1px solid var(--border);">
@@ -101,8 +108,7 @@ func writeDeviceListHTML(c *gin.Context, srv *server.Server) {
 					<td style="padding: 12px; color: var(--text-secondary);">` + lastSeen + `</td>
 					<td style="padding: 12px; text-align: center;">
 						<a href="/visualize?device=` + safeID + `" class="btn btn-primary" style="padding: 4px 8px; font-size: 12px; margin-right: 5px; text-decoration: none;">View</a>
-						<button onclick="showEditDeviceForm('` + jsID + `')" class="btn btn-secondary" style="padding: 4px 8px; font-size: 12px; margin-right: 5px;">Edit</button>
-						<button onclick="deleteDevice('` + jsID + `', '` + jsHostname + `')" class="btn btn-secondary" style="padding: 4px 8px; font-size: 12px; background: var(--danger);">Delete</button>
+						` + change + `
 					</td>
 				</tr>`
 		}
@@ -181,6 +187,7 @@ func createDevice(srv *server.Server) gin.HandlerFunc {
 
 		// Set initial status
 		device.Status = "unknown"
+		device.ThothOSID = "" // only a pull says what is ThothOS's
 
 		// Stamp the authenticated tenant so the device is visible to the same
 		// company-scoped reads (listDevices/scopeByCompany); never trust a
@@ -236,6 +243,16 @@ func updateDevice(srv *server.Server) gin.HandlerFunc {
 			return
 		}
 
+		if followsThothOS(srv.DB, device.ThothOSID) {
+			if !isJSONRequest(c) {
+				c.Data(http.StatusOK, "text/html", []byte(`<p style="color: var(--danger);">`+errFollowsThothOS+`</p>`))
+				return
+			}
+			c.JSON(http.StatusConflict, gin.H{"error": errFollowsThothOS})
+			return
+		}
+		thothosID := device.ThothOSID
+
 		// htmx / browser form submission.
 		if !isJSONRequest(c) {
 			applyDeviceForm(c, &device)
@@ -263,6 +280,7 @@ func updateDevice(srv *server.Server) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		device.ThothOSID = thothosID // only a pull says what is ThothOS's
 
 		// A device edited to have no enabled collector must not keep a live
 		// status the dashboard counts (nothing polls it anymore).
@@ -294,6 +312,11 @@ func deleteDevice(srv *server.Server) gin.HandlerFunc {
 		// Check if device exists
 		if err := srv.DB.First(&device, "id = ?", id).Error; err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Device not found"})
+			return
+		}
+
+		if followsThothOS(srv.DB, device.ThothOSID) {
+			c.JSON(http.StatusConflict, gin.H{"error": errFollowsThothOS})
 			return
 		}
 

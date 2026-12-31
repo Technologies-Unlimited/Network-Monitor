@@ -75,6 +75,11 @@ func keepTLS(req *http.Request, via []*http.Request) error {
 	return nil
 }
 
+// SetProxyID says which proxy this client speaks for, when it was registered by another.
+func (c *Client) SetProxyID(id string) {
+	c.proxyID = id
+}
+
 // doWithRetry executes the request with bounded exponential backoff. Retries
 // only on transient failures (network errors, 502/503/504); 4xx and 401/403
 // are returned immediately so we don't hammer ThothOS with broken creds.

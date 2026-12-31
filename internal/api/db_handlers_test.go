@@ -27,6 +27,7 @@ func newTestDB(t *testing.T) *gorm.DB {
 		&models.BandwidthTestResult{}, &models.ScheduledTest{},
 		&models.SNMPTemplate{}, &models.OID{}, &models.Alert{},
 		&models.AlertRule{}, &models.ProxyConfig{}, &models.Settings{},
+		&models.ThothOSCopy{},
 	); err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
