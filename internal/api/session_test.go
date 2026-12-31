@@ -232,3 +232,93 @@ func TestDisconnectCancelsHeartbeatAndClearsFallback(t *testing.T) {
 		t.Fatalf("disconnect did not flip the process to standalone mode")
 	}
 }
+
+// TestBootWithoutInternetConnectsLater: a monitor that starts before ThothOS can be
+// reached connects by itself, and one that was disconnected meanwhile stays so.
+func TestBootWithoutInternetConnectsLater(t *testing.T) {
+	prevMin := bootRetryMin
+	bootRetryMin = 20 * time.Millisecond
+	t.Cleanup(func() { bootRetryMin = prevMin })
+
+	for name, stillSaved := range map[string]bool{"connects": true, "disconnected meanwhile": false} {
+		t.Run(name, func(t *testing.T) {
+			resetAuthState(t)
+			stopSessionOnCleanup(t)
+			fake := newFakeThothOS(t)
+			var away atomic.Bool
+			away.Store(true)
+			gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if away.Load() {
+					w.WriteHeader(http.StatusTeapot) // not an answer, and not one the client retries
+					return
+				}
+				fake.server.Config.Handler.ServeHTTP(w, r)
+			}))
+			defer gate.Close()
+
+			db := newTestDB(t)
+			if err := models.SetThothOSConfig(db, &models.ThothOSConfig{URL: gate.URL, APIKey: "tk_test"}); err != nil {
+				t.Fatal(err)
+			}
+			ConnectOnBoot(ThothOSSessionConfig{Client: thothos.NewClient(gate.URL, "tk_test"), DB: db, ProxyName: "test-proxy"})
+			if ThothOSSessionActive() || !middleware.IsStandaloneMode() {
+				t.Fatal("without ThothOS the monitor must run standalone")
+			}
+			if !stillSaved {
+				if err := models.ClearThothOSConfig(db); err != nil {
+					t.Fatal(err)
+				}
+			}
+			away.Store(false)
+
+			deadline := time.Now().Add(time.Second)
+			for !(ThothOSSessionActive() && !middleware.IsStandaloneMode()) && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			if got := ThothOSSessionActive(); got != stillSaved {
+				t.Fatalf("connected = %v, want %v", got, stillSaved)
+			}
+			if stillSaved && middleware.IsStandaloneMode() {
+				t.Fatal("a connected monitor must not stay in standalone mode")
+			}
+		})
+	}
+}
+
+// TestDisconnectDuringABootRetryStays: a try that was under way when the monitor was
+// disconnected does not connect it again.
+func TestDisconnectDuringABootRetryStays(t *testing.T) {
+	prevMin := bootRetryMin
+	bootRetryMin = 20 * time.Millisecond
+	t.Cleanup(func() { bootRetryMin = prevMin })
+	resetAuthState(t)
+	stopSessionOnCleanup(t)
+	fake := newFakeThothOS(t)
+	db := newTestDB(t)
+	var tries atomic.Int32
+	answered := make(chan struct{})
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case !strings.HasSuffix(r.URL.Path, "/validate"):
+		case tries.Add(1) == 1:
+			w.WriteHeader(http.StatusTeapot) // the start
+			return
+		default:
+			if err := teardownThothOSSession(db); err != nil {
+				t.Error(err)
+			}
+			defer close(answered)
+		}
+		fake.server.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer gate.Close()
+	if err := models.SetThothOSConfig(db, &models.ThothOSConfig{URL: gate.URL, APIKey: "tk_test"}); err != nil {
+		t.Fatal(err)
+	}
+	ConnectOnBoot(ThothOSSessionConfig{Client: thothos.NewClient(gate.URL, "tk_test"), DB: db, ProxyName: "test-proxy"})
+	<-answered
+	time.Sleep(200 * time.Millisecond)
+	if ThothOSSessionActive() || !middleware.IsStandaloneMode() || middleware.GetGlobalAuthContext() != nil {
+		t.Fatal("a disconnected monitor was connected again")
+	}
+}

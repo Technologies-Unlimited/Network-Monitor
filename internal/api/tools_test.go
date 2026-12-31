@@ -207,14 +207,6 @@ func TestSNMPProtocolMappers(t *testing.T) {
 		getSNMPVersion("garbage") != gosnmp.Version2c {
 		t.Error("getSNMPVersion mapping wrong")
 	}
-	if getAuthProtocol("sha256") != gosnmp.SHA256 || getAuthProtocol("md5") != gosnmp.MD5 ||
-		getAuthProtocol("") != gosnmp.NoAuth {
-		t.Error("getAuthProtocol mapping wrong")
-	}
-	if getPrivProtocol("aes") != gosnmp.AES || getPrivProtocol("aes256") != gosnmp.AES256 ||
-		getPrivProtocol("") != gosnmp.NoPriv {
-		t.Error("getPrivProtocol mapping wrong")
-	}
 }
 
 func TestConvertPDUToResult(t *testing.T) {

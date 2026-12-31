@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"net"
 	"sync"
 	"time"
 
@@ -94,7 +95,6 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 	reporter := &resultsReporter{
 		client:    cfg.Client,
 		db:        cfg.DB,
-		src:       getSampleSource(),
 		proxyName: cfg.ProxyName,
 		maxBuffer: maxBufferedResults,
 	}
@@ -110,6 +110,9 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 			log.Info().Msg("ThothOS results reporter stopped")
 			return
 		case <-ticker.C:
+			// Read each time: the boot path starts this session before main.go wires the
+			// source, and a source read once at the start stayed nil until a reconnect.
+			reporter.src = getSampleSource()
 			reporter.reportOnce(time.Now())
 		}
 	}
@@ -195,9 +198,9 @@ func collectDeviceResults(db *gorm.DB, src DeviceSampleSource, now time.Time) []
 
 	for i := range devices {
 		device := &devices[i]
-		// deviceName/ipAddress are required + must be non-empty server-side; skip
-		// a malformed row rather than fail the whole batch.
-		if device.Hostname == "" || device.IPAddress == "" {
+		// ThothOS needs a name and an IP address, and refuses the whole batch for one
+		// device without: one watched by its host name stays on this monitor.
+		if device.Hostname == "" || net.ParseIP(device.IPAddress) == nil {
 			continue
 		}
 

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/gin-gonic/gin"
 )
 
@@ -219,6 +220,28 @@ func TestVerifyMFAForwardsChallengeTokenToThothOS(t *testing.T) {
 		if sent[field] != want {
 			t.Errorf("ThothOS step-2 body %s = %v, want %s", field, sent[field], want)
 		}
+	}
+}
+
+// TestSigningInReplacesAKeyFromTheSettings: at the next start the monitor would otherwise
+// go back to that key, which can't have the device logins, and to another name.
+func TestSigningInReplacesAKeyFromTheSettings(t *testing.T) {
+	a := newAuthTestRig(t)
+	stopSessionOnCleanup(t)
+	db := a.svc.db
+	if err := models.SetThothOSConfig(db, &models.ThothOSConfig{URL: a.stub.srv.URL, APIKey: "tk_old", ProxyName: "Front office"}); err != nil {
+		t.Fatal(err)
+	}
+	a.stub.on("/api/auth/proxy/verify-mfa", http.StatusOK, nil, `{"success":true,"apiKey":"tk_new","apiKeyId":"k2","companyId":"c1","userId":"user-1","userType":"employee"}`)
+	if w := a.post(t, "/api/v1/auth/verify-mfa", a.verifyPayload("tok")); w.Code != http.StatusOK {
+		t.Fatalf("status = %d (%s)", w.Code, w.Body)
+	}
+	saved, err := LoadConfigOnStartup(db)
+	if err != nil || saved == nil || saved.APIKey != "tk_new" || saved.ProxyName != "Front office" {
+		t.Errorf("saved = %+v, %v", saved, err)
+	}
+	if models.HasThothOSConfig(db) {
+		t.Error("the old key is still in the settings")
 	}
 }
 

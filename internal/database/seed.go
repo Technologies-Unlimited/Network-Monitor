@@ -141,7 +141,7 @@ func LoadDevicesIntoCollectors(db *gorm.DB, icmpCollector *icmp.Collector, snmpC
 			icmpCollector.AddDevice(&device)
 			log.Info().Str("hostname", device.Hostname).Str("address", device.IPAddress).Msg("Added device to ICMP monitoring")
 		}
-		if device.SNMPEnabled && device.SNMPTemplate != nil {
+		if device.SNMPEnabled && device.SNMPTemplate.HasLogin() {
 			snmpCollector.AddDevice(&device, device.SNMPTemplate)
 			log.Info().Str("hostname", device.Hostname).Str("address", device.IPAddress).Msg("Added device to SNMP monitoring")
 		}

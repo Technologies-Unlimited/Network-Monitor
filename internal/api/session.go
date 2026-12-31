@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand"
 	"sync"
 	"time"
 
@@ -21,15 +20,6 @@ import (
 // ThothOS. It is a package var (not a const) purely so tests can shrink it to
 // exercise the loop deterministically; production never overrides it.
 var defaultHeartbeatInterval = 60 * time.Second
-
-// configSyncMinInterval/configSyncMaxInterval bound the jittered cadence of the
-// config re-pull loop. Jitter spreads load when many proxies reconnect at once.
-// They are package vars only so tests can shrink them; production leaves the
-// 60-120s window.
-var (
-	configSyncMinInterval = 60 * time.Second
-	configSyncMaxInterval = 120 * time.Second
-)
 
 // ThothOSSessionConfig carries everything the session lifecycle needs to
 // register the proxy and then run the heartbeat + config-pull loop. It is the
@@ -172,58 +162,166 @@ func StartThothOSSession(cfg ThothOSSessionConfig) (*thothos.ProxyConfig, error)
 	}
 
 	sessionManager.start(func(ctx context.Context) {
-		// Apply the initial config concurrently so a slow ThothOS cannot delay
-		// the first heartbeat. Unlike the old write-only ConfigCache pull, this
-		// PERSISTS templates/OIDs into SQLite and retunes the live collectors.
-		safego.Go("thothos-initial-config", func() {
-			res := applyConfigFromClient(cfg.DB, cfg.Client)
-			logApplyResult("initial", res)
-		})
-		// Re-pull + re-apply the config on a jittered 60-120s cadence. This is
-		// the pull-based replacement for the removed webhook push channel: any
-		// ThothOS-side template/OID change reaches the proxy within one cycle,
-		// and the proxy keeps a persisted local copy for offline capability.
-		safego.Go("thothos-config-sync", func() {
-			runConfigSyncLoop(ctx, cfg)
+		// The settings are asked for at once, and again whenever a heartbeat says that they
+		// changed (ThothOS#8558). In between the monitor works from its own copy.
+		changed := make(chan struct{}, 1)
+		safego.Go("thothos-config", func() {
+			runConfigLoop(ctx, cfg, changed)
 		})
 		// Report poller results (device up/down + latency + loss) UP to ThothOS
 		// on a fixed cadence. This is the results-up channel — without it a down
 		// router on the buyer's LAN is invisible in ThothOS; the only NM->ThothOS
 		// data was the 5-scalar heartbeat.
 		startResultsReporter(ctx, cfg)
-		runHeartbeatLoop(ctx, cfg, interval)
+		// Tell ThothOS of each change that lasted, in one message (device_events.go).
+		startDeviceEventSender(ctx, cfg)
+		runHeartbeatLoop(ctx, cfg, interval, changed)
 	})
 
 	return proxyConfig, nil
 }
 
-// runConfigSyncLoop re-pulls and re-applies the ThothOS config on a jittered
-// cadence until ctx is cancelled (disconnect/logout/shutdown stops it cleanly).
-func runConfigSyncLoop(ctx context.Context, cfg ThothOSSessionConfig) {
-	log.Info().
-		Dur("min", configSyncMinInterval).
-		Dur("max", configSyncMaxInterval).
-		Msg("ThothOS config-sync loop started")
+// bootRetryMin/bootRetryMax bound the pause between two tries to connect with the
+// saved credentials after a start that could not reach ThothOS. Package vars only so
+// tests can shrink them.
+var (
+	bootRetryMin = 10 * time.Second
+	bootRetryMax = 5 * time.Minute
+)
 
+// ConnectOnBoot connects with the saved credentials. When that fails the monitor runs
+// standalone and keeps trying: after a power cut it is often up before the internet
+// is, and before this it then reported nothing until someone restarted it.
+func ConnectOnBoot(cfg ThothOSSessionConfig) {
+	err := connectSaved(cfg, func() bool { return true })
+	if err == nil {
+		return
+	}
+	if errors.Is(err, errKeySwitchedOff) {
+		middleware.SetStandaloneMode(true)
+		return
+	}
+	log.Error().Err(err).Msg("Failed to connect to ThothOS - trying again until it can be reached")
+	if middleware.GetGlobalAuthContext() == nil {
+		middleware.SetStandaloneMode(true)
+	}
+	// Not once connected through the login or the settings meanwhile, or disconnected for
+	// good: a disconnect deletes the saved credentials.
+	wanted := func() bool { return !ThothOSSessionActive() && installedThothOSOrigin(cfg.DB) != "" }
+	safego.Go("thothos-boot-retry", func() {
+		for pause := bootRetryMin; ; pause = min(pause*2, bootRetryMax) {
+			time.Sleep(pause)
+			if !wanted() {
+				return
+			}
+			err := connectSaved(cfg, wanted)
+			if errors.Is(err, errKeySwitchedOff) {
+				return
+			}
+			if err != nil {
+				log.Warn().Err(err).Msg("Still no connection to ThothOS")
+				continue
+			}
+			return
+		}
+	})
+}
+
+// errKeySwitchedOff ends the tries to connect with a key.
+var errKeySwitchedOff = errors.New("ThothOS switched this key off")
+
+// connectSaved validates the key and starts the session. The validation can wait a
+// minute for an answer, so it asks once more whether the session is still wanted.
+func connectSaved(cfg ThothOSSessionConfig, wanted func() bool) error {
+	auth, err := cfg.Client.ValidateAPIKey()
+	if err != nil {
+		if auth != nil && auth.Refused && wanted() && keySwitchedOff(cfg.DB) {
+			endSwitchedOffKey(cfg.DB)
+			return errKeySwitchedOff
+		}
+		return err
+	}
+	if !wanted() {
+		return nil
+	}
+	middleware.SetGlobalAuthContext(&middleware.AuthContext{
+		CompanyID:   auth.CompanyID,
+		APIKeyID:    auth.ApiKeyID,
+		ProxyID:     auth.ProxyID,
+		Permissions: auth.Permissions,
+	})
+	proxyConfig, err := StartThothOSSession(cfg)
+	if err != nil {
+		return fmt.Errorf("failed to register proxy with ThothOS: %w", err)
+	}
+	middleware.SetStandaloneMode(false)
+	log.Info().
+		Str("companyId", auth.CompanyID).
+		Str("proxyId", proxyConfig.ID).
+		Str("proxyName", proxyConfig.ProxyName).
+		Msg("Proxy registered with ThothOS")
+	return nil
+}
+
+// runConfigLoop asks for the settings at the start and then each time changed says that
+// ThothOS has others, until ctx is cancelled. A pull that fails is tried again after the
+// next heartbeat, which still finds the version different.
+func runConfigLoop(ctx context.Context, cfg ThothOSSessionConfig, changed <-chan struct{}) {
 	for {
+		res, err := syncConfig(cfg.DB, cfg.Client)
+		switch {
+		case err == nil:
+			logApplyResult(res)
+		case errors.Is(err, thothos.ErrKeyRefused):
+			checkRefusedKey(cfg)
+		default:
+			log.Warn().Err(err).Msg("The settings could not be taken from ThothOS; going on with the ones stored here")
+		}
 		select {
 		case <-ctx.Done():
-			log.Info().Msg("ThothOS config-sync loop stopped")
 			return
-		case <-time.After(nextConfigSyncDelay()):
-			res := applyConfigFromClient(cfg.DB, cfg.Client)
-			logApplyResult("periodic", res)
+		case <-changed:
 		}
 	}
 }
 
-// nextConfigSyncDelay returns a jittered delay in [min, max).
-func nextConfigSyncDelay() time.Duration {
-	span := configSyncMaxInterval - configSyncMinInterval
-	if span <= 0 {
-		return configSyncMinInterval
+// checkRefusedKey asks ThothOS once more about a key it refused, and has a key that was
+// switched off end the connection and take the device logins with it.
+func checkRefusedKey(cfg ThothOSSessionConfig) {
+	keyID := cfg.Client.GetApiKeyID()
+	answer, err := cfg.Client.CheckKey()
+	if err == nil || answer == nil || !answer.Refused {
+		return // an outage, or it was only for a moment
 	}
-	return configSyncMinInterval + time.Duration(rand.Int63n(int64(span)))
+	// A new sign-in switches the old key off: what it says is no longer about this monitor.
+	if auth := middleware.GetGlobalAuthContext(); auth == nil || auth.APIKeyID != keyID {
+		return
+	}
+	if !keySwitchedOff(cfg.DB) {
+		log.Warn().Msg("This monitor's ThothOS key ran out; sign in again. It goes on with the settings stored here")
+		return
+	}
+	StopThothOSSession()
+	middleware.SetGlobalAuthContext(nil)
+	middleware.SetStandaloneMode(true)
+	endSwitchedOffKey(cfg.DB)
+}
+
+// keySwitchedOff reports whether a key that ThothOS itself refused was switched off, and
+// did not simply run out (ThothOS#7262). An hour is left for a clock that is off.
+func keySwitchedOff(db *gorm.DB) bool {
+	stored, err := loadThothOSCopy(db)
+	if err != nil || stored == nil {
+		return false // nothing here to take away
+	}
+	return stored.KeyExpiresAt == nil || time.Now().Before(stored.KeyExpiresAt.Add(-time.Hour))
+}
+
+func endSwitchedOffKey(db *gorm.DB) {
+	log.Error().Msg("ThothOS switched this monitor's key off: it no longer asks, and deletes the device logins it had from ThothOS")
+	if err := forgetLogins(db); err != nil {
+		log.Error().Err(err).Msg("The device logins could not be deleted")
+	}
 }
 
 // StopThothOSSession cancels the live heartbeat + config-pull loop. Used by the
@@ -261,7 +359,7 @@ func persistProxyRegistration(db *gorm.DB, proxyID string) {
 // runHeartbeatLoop sends a heartbeat every interval until ctx is cancelled.
 // This is the ONE liveness loop; cancelling ctx (disconnect/logout/shutdown)
 // stops it cleanly.
-func runHeartbeatLoop(ctx context.Context, cfg ThothOSSessionConfig, interval time.Duration) {
+func runHeartbeatLoop(ctx context.Context, cfg ThothOSSessionConfig, interval time.Duration, configChanged chan<- struct{}) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -273,15 +371,21 @@ func runHeartbeatLoop(ctx context.Context, cfg ThothOSSessionConfig, interval ti
 			log.Info().Msg("ThothOS heartbeat loop stopped")
 			return
 		case <-ticker.C:
-			sendHeartbeat(cfg)
+			if sendHeartbeat(cfg) {
+				select {
+				case configChanged <- struct{}{}:
+				default: // one is already waiting
+				}
+			}
 		}
 	}
 }
 
 // sendHeartbeat reports current node/device counts to ThothOS and, on success,
 // stamps the local ProxyConfig.LastHeartbeat so the proxy's own /auth/status
-// view is not permanently stale.
-func sendHeartbeat(cfg ThothOSSessionConfig) {
+// view is not permanently stale. It returns whether ThothOS has other settings for this
+// monitor than the ones it works with.
+func sendHeartbeat(cfg ThothOSSessionConfig) (configChanged bool) {
 	var nodeCount int64
 	var deviceCount int64
 
@@ -292,16 +396,22 @@ func sendHeartbeat(cfg ThothOSSessionConfig) {
 		log.Error().Err(err).Msg("Failed to count devices for heartbeat")
 	}
 
-	_, err := cfg.Client.SendHeartbeat(thothos.HeartbeatStatus{
-		IPAddress:   netutil.OutboundIP(),
-		Port:        cfg.Port,
-		Version:     cfg.Version,
-		AgentCount:  int(nodeCount),
-		DeviceCount: int(deviceCount),
+	held := heldConfigVersion(cfg.DB, cfg.Client.GetCompanyID())
+	answer, err := cfg.Client.SendHeartbeat(thothos.HeartbeatStatus{
+		IPAddress:     netutil.OutboundIP(),
+		Port:          cfg.Port,
+		Version:       cfg.Version,
+		AgentCount:    int(nodeCount),
+		DeviceCount:   int(deviceCount),
+		ConfigVersion: held,
 	})
+	if errors.Is(err, thothos.ErrKeyRefused) {
+		checkRefusedKey(cfg)
+		return false
+	}
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to send heartbeat to ThothOS")
-		return
+		return false
 	}
 
 	stampLastHeartbeat(cfg.DB)
@@ -309,6 +419,18 @@ func sendHeartbeat(cfg ThothOSSessionConfig) {
 		Int64("nodes", nodeCount).
 		Int64("devices", deviceCount).
 		Msg("Heartbeat sent to ThothOS")
+
+	// An older ThothOS says nothing about its settings.
+	if answer.CurrentConfigVersion == "" {
+		return false
+	}
+	if answer.CurrentConfigVersion != held {
+		return true
+	}
+	if err := cfg.DB.Model(&models.ThothOSCopy{}).Where("version = ?", held).Update("confirmed_at", time.Now()).Error; err != nil {
+		log.Debug().Err(err).Msg("Failed to stamp that the settings are still current")
+	}
+	return false
 }
 
 // stampLastHeartbeat best-effort records the heartbeat time on the persisted
@@ -352,7 +474,12 @@ func teardownThothOSSession(db *gorm.DB) error {
 	//    (LoadConfigOnStartup); either surviving would auto-reconnect on the
 	//    next boot, which is exactly the cosmetic-disconnect bug. Collect (not
 	//    swallow) each error so a failed delete can be surfaced to the operator.
+	//    The device logins the company gave this monitor go with them.
 	var errs []error
+	if err := forgetLogins(db); err != nil {
+		log.Error().Err(err).Msg("Failed to delete the device logins from ThothOS on teardown")
+		errs = append(errs, err)
+	}
 	if err := models.ClearThothOSConfig(db); err != nil {
 		log.Error().Err(err).Msg("Failed to clear ThothOS settings on teardown")
 		errs = append(errs, err)

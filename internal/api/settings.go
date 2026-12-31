@@ -44,6 +44,10 @@ func RegisterAuthedSettingsRoutes(router *gin.RouterGroup, srv *server.Server) {
 		settings.GET("", getSettings(srv))
 		settings.PUT("/theme", setTheme(srv))
 
+		// When a device that goes down or up is reported to ThothOS.
+		settings.GET("/device-alerts", getDeviceAlertSettings(srv))
+		settings.PUT("/device-alerts", setDeviceAlertSettings(srv))
+
 		// ThothOS configuration endpoints — must require auth so an attacker
 		// on the LAN can't overwrite the API key or read the saved URL.
 		settings.GET("/thothos", getThothOSConfig(srv))

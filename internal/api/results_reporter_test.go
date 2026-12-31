@@ -73,6 +73,7 @@ func TestCollectDeviceResults(t *testing.T) {
 		{ID: "up-dev", Hostname: "router-up", IPAddress: "10.0.0.1", DeviceType: "router"},
 		{ID: "down-dev", Hostname: "router-down", IPAddress: "10.0.0.2", DeviceType: "switch"},
 		{ID: "never-dev", Hostname: "router-unknown", IPAddress: "10.0.0.3", DeviceType: "server"},
+		{ID: "named-dev", Hostname: "router-by-name", IPAddress: "router.example", DeviceType: "router"},
 		{ID: "blank-dev", Hostname: "", IPAddress: "10.0.0.4", DeviceType: "router"},
 	}
 	for i := range seed {

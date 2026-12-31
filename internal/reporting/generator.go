@@ -62,6 +62,10 @@ func (g *Generator) GenerateDeviceReport(format string, startDate, endDate time.
 		if device.LastSeen != nil && !device.LastSeen.IsZero() {
 			uptimeHours = time.Since(*device.LastSeen).Hours()
 		}
+		var nodeID string
+		if device.NodeID != nil {
+			nodeID = *device.NodeID
+		}
 
 		reportData = append(reportData, exporters.DeviceReportData{
 			ID:          device.ID,
@@ -73,7 +77,7 @@ func (g *Generator) GenerateDeviceReport(format string, startDate, endDate time.
 			Location:    device.Location,
 			Status:      device.Status,
 			LastSeen:    device.LastSeen,
-			NodeID:      device.NodeID,
+			NodeID:      nodeID,
 			CreatedAt:   device.CreatedAt,
 			UptimeHours: uptimeHours,
 		})

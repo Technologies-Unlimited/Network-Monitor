@@ -438,8 +438,12 @@ func (s *AuthService) handleVerifyMFA(c *gin.Context) {
 		Str("companyId", thothosResp.CompanyID).
 		Msg("MFA verification successful, saving configuration")
 
-	// Get proxy name from environment or hostname
+	// The name from the environment, else the one this monitor had: signing in again must
+	// not make a second monitor of it in ThothOS.
 	proxyName := os.Getenv("PROXY_NAME")
+	if proxyName == "" {
+		proxyName = savedProxyName(s.db)
+	}
 	if proxyName == "" {
 		proxyName = fmt.Sprintf("Network-Monitor-%s", hostname)
 	}
@@ -469,6 +473,15 @@ func (s *AuthService) handleVerifyMFA(c *gin.Context) {
 	}
 	if err := s.db.Create(&config).Error; err != nil {
 		log.Error().Err(err).Msg("Failed to save proxy configuration")
+		c.JSON(http.StatusInternalServerError, VerifyMFAResponse{
+			Success: false,
+			Error:   "Failed to save configuration: " + err.Error(),
+		})
+		return
+	}
+	// A key typed in the settings before would win over this one at the next start.
+	if err := models.ClearThothOSConfig(s.db); err != nil {
+		log.Error().Err(err).Msg("Failed to remove the key from the settings")
 		c.JSON(http.StatusInternalServerError, VerifyMFAResponse{
 			Success: false,
 			Error:   "Failed to save configuration: " + err.Error(),
@@ -891,6 +904,18 @@ func loginPage(c *gin.Context) {
 	c.HTML(http.StatusOK, "login.html", gin.H{
 		"title": "Login - Network Monitor",
 	})
+}
+
+// savedProxyName is the name this monitor is registered under, "" when it never was.
+func savedProxyName(db *gorm.DB) string {
+	if config, err := models.GetThothOSConfig(db); err == nil && config.ProxyName != "" {
+		return config.ProxyName
+	}
+	var config models.ProxyConfig
+	if err := db.Limit(1).Find(&config).Error; err != nil {
+		return ""
+	}
+	return config.ProxyName
 }
 
 // LoadConfigOnStartup loads existing configuration from database

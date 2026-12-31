@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"net/http"
 
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/middleware"
@@ -9,7 +10,18 @@ import (
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/thothos"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog/log"
+	"gorm.io/gorm"
 )
+
+// errFollowsThothOS refuses an edit of what the next pull would put back, or, worse, never
+// would as long as nothing changes in ThothOS.
+const errFollowsThothOS = "This comes from ThothOS. Change it there; this monitor follows within a minute"
+
+// followsThothOS reports whether a row is ThothOS's to change: it came from there, and
+// this monitor is set up to work with a ThothOS, reachable or not.
+func followsThothOS(db *gorm.DB, thothosID string) bool {
+	return thothosID != "" && installedThothOSOrigin(db) != ""
+}
 
 // listSNMPTemplates returns all SNMP templates
 func listSNMPTemplates(srv *server.Server) gin.HandlerFunc {
@@ -39,6 +51,7 @@ func createSNMPTemplate(srv *server.Server) gin.HandlerFunc {
 			return
 		}
 
+		template.ThothOSID = "" // only a pull says what is ThothOS's
 		if err := srv.DB.Create(&template).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -75,11 +88,24 @@ func updateSNMPTemplate(srv *server.Server) gin.HandlerFunc {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Template not found"})
 			return
 		}
+		if followsThothOS(srv.DB, template.ThothOSID) {
+			c.JSON(http.StatusConflict, gin.H{"error": errFollowsThothOS})
+			return
+		}
 
+		thothosID, login := template.ThothOSID, template.Login()
 		if err := c.ShouldBindJSON(&template); err != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+		template.ThothOSID = thothosID
+		// No answer ever shows a login, so a part left blank is one to keep.
+		template.SetLogin(models.SNMPLogin{
+			Community:    cmp.Or(template.Community, login.Community),
+			Username:     cmp.Or(template.Username, login.Username),
+			AuthPassword: cmp.Or(template.AuthPassword, login.AuthPassword),
+			PrivPassword: cmp.Or(template.PrivPassword, login.PrivPassword),
+		})
 
 		if err := srv.DB.Save(&template).Error; err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -98,6 +124,10 @@ func deleteSNMPTemplate(srv *server.Server) gin.HandlerFunc {
 
 		if err := srv.DB.First(&template, "id = ?", id).Error; err != nil {
 			c.JSON(http.StatusNotFound, gin.H{"error": "Template not found"})
+			return
+		}
+		if followsThothOS(srv.DB, template.ThothOSID) {
+			c.JSON(http.StatusConflict, gin.H{"error": errFollowsThothOS})
 			return
 		}
 
@@ -137,6 +167,8 @@ func createOID(srv *server.Server) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 			return
 		}
+
+		oid.ThothOSID = "" // only ThothOS gives one
 
 		// Set CompanyID from auth context for multi-tenancy
 		companyID := middleware.GetCompanyID(c)
@@ -217,23 +249,23 @@ func updateOID(srv *server.Server) gin.HandlerFunc {
 		oid.ThothOSID = thothosID
 		oid.CompanyID = companyID
 
-		// Sync to ThothOS if we have a ThothOS ID
-		if thothosID != "" && companyID != "default" {
+		// One that is ThothOS's changes there first. Saved here alone, it would stay
+		// different until ThothOS changes too.
+		if followsThothOS(srv.DB, thothosID) {
 			thothosClient, err := getThothOSClient(srv)
-			if err == nil && thothosClient != nil {
-				input := thothos.OIDInput{
+			if err == nil {
+				_, err = thothosClient.UpdateOID(thothosID, thothos.OIDInput{
 					OIDName:     oid.Name,
 					OID:         oid.OID,
 					Description: oid.Description,
-				}
-
-				_, err := thothosClient.UpdateOID(thothosID, input)
-				if err != nil {
-					log.Warn().Err(err).Str("thothosId", thothosID).Msg("Failed to sync OID update to ThothOS")
-				} else {
-					log.Info().Str("thothosId", thothosID).Msg("OID update synced to ThothOS")
-				}
+				})
 			}
+			if err != nil {
+				log.Warn().Err(err).Str("thothosId", thothosID).Msg("Failed to change the OID in ThothOS")
+				c.JSON(http.StatusBadGateway, gin.H{"error": "This OID is ThothOS's and could not be changed there: " + err.Error()})
+				return
+			}
+			log.Info().Str("thothosId", thothosID).Msg("OID update synced to ThothOS")
 		}
 
 		if err := srv.DB.Save(&oid).Error; err != nil {
@@ -256,17 +288,18 @@ func deleteOID(srv *server.Server) gin.HandlerFunc {
 			return
 		}
 
-		// Sync deletion to ThothOS if we have a ThothOS ID
-		if oid.ThothOSID != "" && oid.CompanyID != "default" {
+		// Deleted there first, like an edit.
+		if followsThothOS(srv.DB, oid.ThothOSID) {
 			thothosClient, err := getThothOSClient(srv)
-			if err == nil && thothosClient != nil {
-				deleted, err := thothosClient.DeleteOID(oid.ThothOSID)
-				if err != nil {
-					log.Warn().Err(err).Str("thothosId", oid.ThothOSID).Msg("Failed to sync OID deletion to ThothOS")
-				} else if deleted {
-					log.Info().Str("thothosId", oid.ThothOSID).Msg("OID deletion synced to ThothOS")
-				}
+			if err == nil {
+				_, err = thothosClient.DeleteOID(oid.ThothOSID)
 			}
+			if err != nil {
+				log.Warn().Err(err).Str("thothosId", oid.ThothOSID).Msg("Failed to delete the OID in ThothOS")
+				c.JSON(http.StatusBadGateway, gin.H{"error": "This OID is ThothOS's and could not be deleted there: " + err.Error()})
+				return
+			}
+			log.Info().Str("thothosId", oid.ThothOSID).Msg("OID deletion synced to ThothOS")
 		}
 
 		if err := srv.DB.Delete(&oid).Error; err != nil {

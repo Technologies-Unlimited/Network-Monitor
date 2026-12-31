@@ -13,9 +13,6 @@ func init() {
 }
 
 func TestEncryptDecryptRoundTrip(t *testing.T) {
-	if !CryptoKeyConfigured() {
-		t.Fatal("expected crypto key to be configured in test")
-	}
 	plain := "tk_super_secret_api_key_value"
 	enc, err := EncryptField(plain)
 	if err != nil {

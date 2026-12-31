@@ -25,6 +25,8 @@ vendor/
 *.db
 *.db-shm
 *.db-wal
+*.db.key
+*.db.key.new
 *.sqlite
 *.sqlite3
 network-proxy.db

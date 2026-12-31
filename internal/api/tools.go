@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/agent/snmp"
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/server"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/tools"
 	"github.com/gin-gonic/gin"
@@ -437,7 +439,9 @@ func snmpQuery(srv *server.Server) gin.HandlerFunc {
 
 		// Configure SNMPv3 if needed
 		if req.Version == "v3" {
-			configureSNMPv3Client(snmpClient, req)
+			snmp.ConfigureV3(snmpClient, models.SNMPLogin{
+				Username: req.Username, AuthPassword: req.AuthPassword, PrivPassword: req.PrivPassword,
+			}, req.AuthProtocol, req.PrivProtocol)
 		}
 
 		// Connect
@@ -513,68 +517,6 @@ func getSNMPVersion(version string) gosnmp.SnmpVersion {
 		return gosnmp.Version3
 	default:
 		return gosnmp.Version2c
-	}
-}
-
-// configureSNMPv3Client sets up SNMPv3 parameters for the client
-func configureSNMPv3Client(client *gosnmp.GoSNMP, req SNMPQueryRequest) {
-	client.SecurityModel = gosnmp.UserSecurityModel
-
-	// Determine message flags based on what's configured
-	if req.AuthPassword != "" && req.PrivPassword != "" {
-		client.MsgFlags = gosnmp.AuthPriv
-	} else if req.AuthPassword != "" {
-		client.MsgFlags = gosnmp.AuthNoPriv
-	} else {
-		client.MsgFlags = gosnmp.NoAuthNoPriv
-	}
-
-	client.SecurityParameters = &gosnmp.UsmSecurityParameters{
-		UserName:                 req.Username,
-		AuthenticationProtocol:   getAuthProtocol(req.AuthProtocol),
-		AuthenticationPassphrase: req.AuthPassword,
-		PrivacyProtocol:          getPrivProtocol(req.PrivProtocol),
-		PrivacyPassphrase:        req.PrivPassword,
-	}
-}
-
-// getAuthProtocol converts string to gosnmp auth protocol
-func getAuthProtocol(protocol string) gosnmp.SnmpV3AuthProtocol {
-	switch strings.ToUpper(protocol) {
-	case "MD5":
-		return gosnmp.MD5
-	case "SHA":
-		return gosnmp.SHA
-	case "SHA224":
-		return gosnmp.SHA224
-	case "SHA256":
-		return gosnmp.SHA256
-	case "SHA384":
-		return gosnmp.SHA384
-	case "SHA512":
-		return gosnmp.SHA512
-	default:
-		return gosnmp.NoAuth
-	}
-}
-
-// getPrivProtocol converts string to gosnmp privacy protocol
-func getPrivProtocol(protocol string) gosnmp.SnmpV3PrivProtocol {
-	switch strings.ToUpper(protocol) {
-	case "DES":
-		return gosnmp.DES
-	case "AES", "AES128":
-		return gosnmp.AES
-	case "AES192":
-		return gosnmp.AES192
-	case "AES256":
-		return gosnmp.AES256
-	case "AES192C":
-		return gosnmp.AES192C
-	case "AES256C":
-		return gosnmp.AES256C
-	default:
-		return gosnmp.NoPriv
 	}
 }
 

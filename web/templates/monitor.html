@@ -7,6 +7,7 @@
     <script src="https://unpkg.com/htmx.org@1.9.10"></script>
     <link rel="stylesheet" href="/static/style.css">
     <script src="/static/theme.js"></script>
+    <script src="/static/thothos-settings.js"></script>
     <style>
         .tabs {
             display: flex;
@@ -556,6 +557,7 @@
             <div id="connection-status" class="connection-status disconnected">
                 <div class="status-dot disconnected"></div>
                 <span id="connection-text">Checking ThothOS connection...</span>
+                <span id="settings-age" style="color: var(--text-secondary);"></span>
                 <button id="sync-btn" class="btn btn-primary sync-btn" onclick="syncMonitoringData()" style="margin-left: auto;">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M21 12a9 9 0 0 1-9 9m9-9a9 9 0 0 0-9-9m9 9H3m0 0a9 9 0 0 1 9-9m-9 9a9 9 0 0 0 9 9"/>
@@ -794,7 +796,7 @@
         }
 
         // Update connection status UI
-        function updateConnectionStatus(connected, companyId) {
+        function updateConnectionStatus(connected, companyId, settings) {
             const statusEl = document.getElementById('connection-status');
             const dotEl = statusEl.querySelector('.status-dot');
             const textEl = document.getElementById('connection-text');
@@ -812,6 +814,7 @@
                 dotEl.classList.add('disconnected');
                 textEl.textContent = 'Not connected to ThothOS. Configure in Settings.';
             }
+            document.getElementById('settings-age').textContent = settingsAge(settings);
         }
 
         // Format time interval
@@ -1219,11 +1222,7 @@
                     <div class="card-info">
                         <div class="info-row">
                             <span class="info-label">Read Community</span>
-                            <span class="info-value mono">${maskString(c.readCommunity)}</span>
-                        </div>
-                        <div class="info-row">
-                            <span class="info-label">Write Community</span>
-                            <span class="info-value mono">${maskString(c.writeCommunity)}</span>
+                            <span class="info-value">${savedLogin(c)}</span>
                         </div>
                     </div>
                 </div>
@@ -1258,24 +1257,16 @@
                     </div>
                     <div class="card-info">
                         <div class="info-row">
-                            <span class="info-label">User Name</span>
-                            <span class="info-value">${escapeHtml(c.userName)}</span>
+                            <span class="info-label">User Name and Passwords</span>
+                            <span class="info-value">${savedLogin(c)}</span>
                         </div>
                         <div class="info-row">
                             <span class="info-label">Auth Method</span>
                             <span class="info-value highlight">${escapeHtml(c.authMethod || 'None')}</span>
                         </div>
                         <div class="info-row">
-                            <span class="info-label">Auth Password</span>
-                            <span class="info-value mono">${maskString(c.authPassword)}</span>
-                        </div>
-                        <div class="info-row">
                             <span class="info-label">Encryption Method</span>
                             <span class="info-value highlight">${escapeHtml(c.encryptionMethod || 'None')}</span>
-                        </div>
-                        <div class="info-row">
-                            <span class="info-label">Encryption Password</span>
-                            <span class="info-value mono">${maskString(c.encryptionPassword)}</span>
                         </div>
                     </div>
                 </div>
@@ -1539,11 +1530,9 @@
             return div.innerHTML;
         }
 
-        // Mask sensitive strings
-        function maskString(str) {
-            if (!str) return '***';
-            if (str.length <= 4) return '****';
-            return str.substring(0, 2) + '****' + str.substring(str.length - 2);
+        // A login is never sent to a page, only whether this monitor has it
+        function savedLogin(login) {
+            return login.saved ? 'Saved' : 'Not on this monitor';
         }
 
         // Load monitoring data
@@ -1559,7 +1548,7 @@
                 }
 
                 monitorData = data.data;
-                updateConnectionStatus(data.isConnected, data.companyId);
+                updateConnectionStatus(data.isConnected, data.companyId, data.settings);
                 updateMetrics(monitorData);
 
                 renderICMPMonitoring(monitorData?.icmpMonitoringTemplates);

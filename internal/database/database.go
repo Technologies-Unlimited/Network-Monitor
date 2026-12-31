@@ -30,6 +30,10 @@ func Initialize() (*gorm.DB, error) {
 
 	log.Info().Str("path", dbPath).Msg("Initializing SQLite database")
 
+	if err := models.PrepareFieldKey(dbPath); err != nil {
+		return nil, err
+	}
+
 	// Configure GORM logger
 	gormLogger := logger.New(
 		&gormLogWriter{},
@@ -42,7 +46,10 @@ func Initialize() (*gorm.DB, error) {
 	)
 
 	// Connect to SQLite database (using pure-Go driver)
-	dsn := fmt.Sprintf("%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)", dbPath)
+	// busy_timeout: a hundred pings finish at once, and SQLite lets one of them
+	// write at a time. Without it the others fail instead of waiting their turn.
+	// secure_delete: a login that was deleted or replaced is wiped from the file too.
+	dsn := fmt.Sprintf("%s?_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)", dbPath)
 	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
 		Logger:                 gormLogger,
 		SkipDefaultTransaction: true,
@@ -67,6 +74,9 @@ func Initialize() (*gorm.DB, error) {
 	if err := runMigrations(db); err != nil {
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
+	if err := sealStoredSecrets(db); err != nil {
+		return nil, fmt.Errorf("failed to encrypt the stored secrets: %w", err)
+	}
 
 	log.Info().Msg("Database initialized successfully")
 	return db, nil
@@ -75,6 +85,8 @@ func Initialize() (*gorm.DB, error) {
 // runMigrations runs all database migrations
 func runMigrations(db *gorm.DB) error {
 	log.Info().Msg("Running database migrations")
+
+	upgradesToDeviceEvents := db.Migrator().HasTable(&models.Device{}) && !db.Migrator().HasTable(&models.DeviceEventState{})
 
 	// Auto-migrate all models
 	models := []interface{}{
@@ -89,6 +101,9 @@ func runMigrations(db *gorm.DB) error {
 		&models.AlertRule{},
 		&models.ProxyConfig{},
 		&models.Settings{},
+		&models.DeviceEvent{},
+		&models.DeviceEventState{},
+		&models.ThothOSCopy{},
 	}
 
 	for _, model := range models {
@@ -102,7 +117,37 @@ func runMigrations(db *gorm.DB) error {
 		return fmt.Errorf("failed to migrate node identity: %w", err)
 	}
 
+	if upgradesToDeviceEvents {
+		if err := carryOverReportedStatus(db); err != nil {
+			return fmt.Errorf("failed to carry over the reported device status: %w", err)
+		}
+	}
+
 	log.Info().Msg("Database migrations completed")
+	return nil
+}
+
+// carryOverReportedStatus notes, on the first start with device events, which
+// devices ThothOS already knows to be down or up from the 30 second report, so the
+// upgrade does not alert the business a second time. A monitor that is not
+// connected has told nobody.
+func carryOverReportedStatus(db *gorm.DB) error {
+	var logins int64
+	if err := db.Model(&models.ProxyConfig{}).Count(&logins).Error; err != nil {
+		return err
+	}
+	if logins == 0 && !models.HasThothOSConfig(db) {
+		return nil
+	}
+	var devices []models.Device
+	if err := db.Where("icmp_enabled = ? AND status IN ?", true, []string{"up", "down"}).Find(&devices).Error; err != nil {
+		return err
+	}
+	for i := range devices {
+		if err := db.Create(&models.DeviceEventState{DeviceID: devices[i].ID, State: devices[i].Status}).Error; err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

@@ -2,10 +2,14 @@ package snmp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/big"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/agent/schedule"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/metrics"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/gosnmp/gosnmp"
@@ -21,10 +25,39 @@ type Collector struct {
 	// monitored purely by SNMP stayed 'unknown' forever even while it was being
 	// polled successfully — the dashboard counted it as neither up nor down. May
 	// be nil in unit tests that only exercise the lifecycle map.
-	db       *gorm.DB
-	devices  map[string]*SNMPDevice
-	mu       sync.RWMutex
-	interval time.Duration
+	db      *gorm.DB
+	devices map[string]*SNMPDevice
+	mu      sync.RWMutex
+	// observer is told how each SNMP-only device answered; nil in tests that need none.
+	// Set once, before Start.
+	observer Observer
+}
+
+// Default poll parameters, for a device that has none of its own.
+const (
+	defaultInterval = 60 * time.Second
+	defaultTimeout  = 5 * time.Second
+	defaultRetries  = 1
+	// maxConcurrentPolls bounds how many devices are asked at the same time.
+	maxConcurrentPolls = 50
+)
+
+// port is where a device answers SNMP. A package var only so tests can stand one in.
+var port uint16 = 161
+
+// sysUpTime answers on every SNMP device: it says that one with no OIDs to read is there.
+var sysUpTime = models.OID{OID: "1.3.6.1.2.1.1.3.0", Name: "sysUpTime"}
+
+// Observer follows whether the devices that only SNMP watches answer, like icmp.Observer
+// does for pings.
+type Observer interface {
+	ObserveStatus(device *models.Device, up bool, lossPct float64)
+	Forget(deviceID string)
+}
+
+// SetObserver wires the observer. Call it before Start and before devices are added.
+func (c *Collector) SetObserver(o Observer) {
+	c.observer = o
 }
 
 // SNMPDevice represents a device configured for SNMP monitoring
@@ -38,10 +71,9 @@ type SNMPDevice struct {
 // reachability-derived Device.Status for the SNMP-only devices it polls.
 func NewCollector(registry *metrics.Registry, db *gorm.DB) *Collector {
 	return &Collector{
-		metrics:  registry,
-		db:       db,
-		devices:  make(map[string]*SNMPDevice),
-		interval: 60 * time.Second,
+		metrics: registry,
+		db:      db,
+		devices: make(map[string]*SNMPDevice),
 	}
 }
 
@@ -75,75 +107,39 @@ func (c *Collector) RemoveDevice(deviceID string) {
 		if c.metrics != nil {
 			c.metrics.ForgetDevice(deviceID)
 		}
-	}
-}
-
-// SetInterval sets the polling interval. Guarded by mu because Start's run
-// loop re-reads it every cycle, so a ThothOS polling-template frequency can
-// retune a LIVE collector (previously the ticker was fixed at Start and
-// SetInterval was inert).
-func (c *Collector) SetInterval(interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	c.mu.Lock()
-	c.interval = interval
-	c.mu.Unlock()
-}
-
-// GetInterval returns the current polling interval.
-func (c *Collector) GetInterval() time.Duration {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.interval
-}
-
-// Start begins polling devices. The loop re-reads the interval each cycle so a
-// SetInterval call from the config-apply step retunes the cadence on the next
-// cycle instead of being ignored.
-func (c *Collector) Start(ctx context.Context) {
-	log.Info().Dur("interval", c.GetInterval()).Msg("SNMP collector started")
-
-	// Initial poll
-	c.pollAllDevices(ctx)
-
-	for {
-		timer := time.NewTimer(c.GetInterval())
-		select {
-		case <-timer.C:
-			c.pollAllDevices(ctx)
-		case <-ctx.Done():
-			timer.Stop()
-			log.Info().Msg("SNMP collector stopped")
-			return
+		if c.observer != nil && !device.Device.ICMPEnabled {
+			c.observer.Forget(deviceID)
 		}
 	}
 }
 
-// pollAllDevices polls all registered devices concurrently
-func (c *Collector) pollAllDevices(ctx context.Context) {
+// Start polls the devices, each at its own interval, until ctx ends.
+func (c *Collector) Start(ctx context.Context) {
+	log.Info().Msg("SNMP collector started")
+	schedule.Every(ctx, maxConcurrentPolls, c.intervals, c.pollDevice)
+	log.Info().Msg("SNMP collector stopped")
+}
+
+// intervals is how often each device is polled.
+func (c *Collector) intervals() map[*SNMPDevice]time.Duration {
 	c.mu.RLock()
-	devices := make([]*SNMPDevice, 0, len(c.devices))
+	defer c.mu.RUnlock()
+	intervals := make(map[*SNMPDevice]time.Duration, len(c.devices))
 	for _, device := range c.devices {
-		devices = append(devices, device)
+		intervals[device] = defaultInterval
+		if device.Device.SNMPInterval > 0 {
+			intervals[device] = time.Duration(device.Device.SNMPInterval) * time.Second
+		}
 	}
-	c.mu.RUnlock()
+	return intervals
+}
 
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 50) // Limit concurrent SNMP queries
-
-	for _, snmpDevice := range devices {
-		wg.Add(1)
-		go func(sd *SNMPDevice) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			c.pollDevice(ctx, sd)
-		}(snmpDevice)
-	}
-
-	wg.Wait()
+// monitored reports whether device is still the one registered under its ID. One that
+// was removed or edited while its poll ran is not, and its result is dropped.
+func (c *Collector) monitored(device *SNMPDevice) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.devices[device.Device.ID] == device
 }
 
 // pollDevice performs SNMP polling on a device
@@ -154,16 +150,23 @@ func (c *Collector) pollDevice(ctx context.Context, snmpDevice *SNMPDevice) {
 	// Create SNMP connection
 	snmpClient := &gosnmp.GoSNMP{
 		Target:    device.IPAddress,
-		Port:      161,
+		Port:      port,
 		Community: template.Community,
 		Version:   c.getSNMPVersion(template.Version),
-		Timeout:   5 * time.Second,
-		Retries:   1,
+		Timeout:   defaultTimeout,
+		Retries:   defaultRetries,
+		Context:   ctx,
+	}
+	if device.SNMPTimeout > 0 {
+		snmpClient.Timeout = time.Duration(device.SNMPTimeout) * time.Second
+	}
+	if device.SNMPTries > 0 {
+		snmpClient.Retries = device.SNMPTries - 1
 	}
 
 	// Configure SNMPv3 if needed
 	if template.Version == "v3" {
-		c.configureSNMPv3(snmpClient, template)
+		ConfigureV3(snmpClient, template.Login(), template.AuthProtocol, template.PrivProtocol)
 	}
 
 	err := snmpClient.Connect()
@@ -181,23 +184,50 @@ func (c *Collector) pollDevice(ctx context.Context, snmpDevice *SNMPDevice) {
 	// Poll each OID in the template, tracking whether the device answered at all
 	// so we can persist an honest reachability status for SNMP-only devices.
 	answered := false
-	for _, oid := range template.OIDs {
-		if c.pollOID(snmpClient, device, oid) {
+	oids := template.OIDs
+	if len(oids) == 0 {
+		oids = []models.OID{sysUpTime}
+	}
+	for _, oid := range oids {
+		value, err := c.readOID(snmpClient, device, oid)
+		if ctx.Err() != nil || !c.monitored(snmpDevice) {
+			return // stopping, or the device is gone or edited: this says nothing about it
+		}
+		if err == nil {
 			answered = true
+			c.metrics.RecordSNMPValue(device.ID, device.IPAddress, oid.Name, value)
+			continue
+		}
+		log.Error().Err(err).Str("device", device.Hostname).Str("oid", oid.OID).Msg("Failed to get SNMP value")
+		c.metrics.RecordSNMPFailure(device.ID, device.IPAddress)
+		if !answered && strings.Contains(err.Error(), "timeout") {
+			break // nobody there: each further OID would only wait as long again
 		}
 	}
 	c.recordReachability(device, answered)
 }
 
-// recordReachability persists an SNMP-derived up/down status to the device row,
-// but ONLY for devices where SNMP is the authoritative status writer — i.e. ICMP
-// is disabled. When ICMP is enabled it owns up/down (loss-based), so SNMP must
-// not fight it; keeping a single writer per device avoids two collectors racing
-// the same column. This closes the "SNMP-only device stuck 'unknown' forever
-// even while actively, successfully polled" gap. No-op when the collector has no
-// DB (unit tests).
+// recordReachability records whether a device answered, but ONLY for devices where
+// SNMP is the authoritative status writer — i.e. ICMP is disabled. When ICMP is
+// enabled it owns up/down (loss-based), so SNMP must not fight it; keeping a single
+// writer per device avoids two collectors racing the same column. This closes the
+// "SNMP-only device stuck 'unknown' forever even while actively, successfully polled"
+// gap, for ThothOS too: its report and its device messages go by the same reading.
 func (c *Collector) recordReachability(device *models.Device, reachable bool) {
-	if c.db == nil || device.ICMPEnabled {
+	if device.ICMPEnabled {
+		return
+	}
+	if c.metrics != nil {
+		var status float64
+		if reachable {
+			status = 1
+		}
+		c.metrics.RecordDeviceStatus(device.ID, device.IPAddress, status)
+	}
+	if c.observer != nil {
+		c.observer.ObserveStatus(device, reachable, 0) // no packets are counted here
+	}
+	if c.db == nil {
 		return
 	}
 	updates := map[string]interface{}{}
@@ -215,41 +245,23 @@ func (c *Collector) recordReachability(device *models.Device, reachable bool) {
 	}
 }
 
-// pollOID queries a single OID and records the metric. It returns true when the
-// device answered (a value came back), which the caller aggregates into the
-// device's SNMP reachability status.
-func (c *Collector) pollOID(client *gosnmp.GoSNMP, device *models.Device, oid models.OID) bool {
+// readOID asks for a single OID. An error means that the device did not answer it.
+func (c *Collector) readOID(client *gosnmp.GoSNMP, device *models.Device, oid models.OID) (interface{}, error) {
 	result, err := client.Get([]string{oid.OID})
 	if err != nil {
-		log.Error().
-			Err(err).
-			Str("device", device.Hostname).
-			Str("oid", oid.OID).
-			Msg("Failed to get SNMP value")
-		return false
+		return nil, err
 	}
-
 	if len(result.Variables) == 0 {
-		log.Warn().
-			Str("device", device.Hostname).
-			Str("oid", oid.OID).
-			Msg("No SNMP variables returned")
-		return false
+		return nil, errors.New("no SNMP variables returned")
 	}
-
-	variable := result.Variables[0]
-	value := c.getSNMPValue(variable)
-
+	value := pduValue(result.Variables[0])
 	log.Debug().
 		Str("device", device.Hostname).
 		Str("oid", oid.OID).
 		Str("name", oid.Name).
 		Interface("value", value).
 		Msg("SNMP value retrieved")
-
-	// Record metric
-	c.metrics.RecordSNMPValue(device.ID, device.IPAddress, oid.Name, value)
-	return true
+	return value, nil
 }
 
 // getSNMPVersion converts string version to gosnmp version
@@ -266,25 +278,39 @@ func (c *Collector) getSNMPVersion(version string) gosnmp.SnmpVersion {
 	}
 }
 
-// configureSNMPv3 sets up SNMPv3 parameters
-func (c *Collector) configureSNMPv3(client *gosnmp.GoSNMP, template *models.SNMPTemplate) {
-	client.SecurityModel = gosnmp.UserSecurityModel
-	client.MsgFlags = gosnmp.AuthPriv
-	client.SecurityParameters = &gosnmp.UsmSecurityParameters{
-		UserName:                 template.Username,
-		AuthenticationProtocol:   c.getAuthProtocol(template.AuthProtocol),
-		AuthenticationPassphrase: template.AuthPassword,
-		PrivacyProtocol:          c.getPrivProtocol(template.PrivProtocol),
-		PrivacyPassphrase:        template.PrivPassword,
+// ConfigureV3 sets a client up for SNMP v3 with the login and protocols given. A protocol
+// counts only with its password, and encryption only with authentication.
+func ConfigureV3(client *gosnmp.GoSNMP, login models.SNMPLogin, authProtocol, privProtocol string) {
+	usm := &gosnmp.UsmSecurityParameters{
+		UserName:               login.Username,
+		AuthenticationProtocol: gosnmp.NoAuth,
+		PrivacyProtocol:        gosnmp.NoPriv,
 	}
+	client.SecurityModel = gosnmp.UserSecurityModel
+	client.MsgFlags = gosnmp.NoAuthNoPriv
+	if auth := AuthProtocol(authProtocol); auth != gosnmp.NoAuth && login.AuthPassword != "" {
+		client.MsgFlags = gosnmp.AuthNoPriv
+		usm.AuthenticationProtocol, usm.AuthenticationPassphrase = auth, login.AuthPassword
+		if priv := PrivProtocol(privProtocol); priv != gosnmp.NoPriv && login.PrivPassword != "" {
+			client.MsgFlags = gosnmp.AuthPriv
+			usm.PrivacyProtocol, usm.PrivacyPassphrase = priv, login.PrivPassword
+		}
+	}
+	client.SecurityParameters = usm
 }
 
-// getAuthProtocol converts string to gosnmp auth protocol
-func (c *Collector) getAuthProtocol(protocol string) gosnmp.SnmpV3AuthProtocol {
-	switch protocol {
+// protocolName spells a protocol one way: ThothOS and people write SHA-256, sha256 and
+// SHA256 for the same one.
+func protocolName(name string) string {
+	return strings.ToUpper(strings.NewReplacer("-", "", "_", "", " ", "").Replace(name))
+}
+
+// AuthProtocol converts a name to gosnmp's auth protocol, NoAuth for none.
+func AuthProtocol(name string) gosnmp.SnmpV3AuthProtocol {
+	switch protocolName(name) {
 	case "MD5":
 		return gosnmp.MD5
-	case "SHA":
+	case "SHA", "SHA1":
 		return gosnmp.SHA
 	case "SHA224":
 		return gosnmp.SHA224
@@ -299,12 +325,12 @@ func (c *Collector) getAuthProtocol(protocol string) gosnmp.SnmpV3AuthProtocol {
 	}
 }
 
-// getPrivProtocol converts string to gosnmp privacy protocol
-func (c *Collector) getPrivProtocol(protocol string) gosnmp.SnmpV3PrivProtocol {
-	switch protocol {
+// PrivProtocol converts a name to gosnmp's privacy protocol, NoPriv for none.
+func PrivProtocol(name string) gosnmp.SnmpV3PrivProtocol {
+	switch protocolName(name) {
 	case "DES":
 		return gosnmp.DES
-	case "AES":
+	case "AES", "AES128":
 		return gosnmp.AES
 	case "AES192":
 		return gosnmp.AES192
@@ -319,29 +345,25 @@ func (c *Collector) getPrivProtocol(protocol string) gosnmp.SnmpV3PrivProtocol {
 	}
 }
 
-// getSNMPValue extracts the value from SNMP variable
-func (c *Collector) getSNMPValue(variable gosnmp.SnmpPDU) interface{} {
+// pduValue is what a device answered: a float64 for any kind of number, so that it can be
+// recorded, and text for all else.
+func pduValue(variable gosnmp.SnmpPDU) interface{} {
 	switch variable.Type {
-	case gosnmp.OctetString:
-		return string(variable.Value.([]byte))
-	case gosnmp.Integer:
-		return variable.Value
-	case gosnmp.Counter32, gosnmp.Counter64, gosnmp.Gauge32:
-		return fmt.Sprintf("%d", variable.Value)
-	case gosnmp.TimeTicks:
-		return fmt.Sprintf("%d", variable.Value)
-	case gosnmp.IPAddress:
-		return variable.Value
+	case gosnmp.Integer, gosnmp.Counter32, gosnmp.Counter64, gosnmp.Gauge32, gosnmp.TimeTicks, gosnmp.Uinteger32:
+		number, _ := new(big.Float).SetInt(gosnmp.ToBigInt(variable.Value)).Float64()
+		return number
+	}
+	switch value := variable.Value.(type) {
+	case nil:
+		return ""
+	case float32:
+		return float64(value)
+	case float64:
+		return value
+	case []byte:
+		return string(value)
 	default:
-		// Coerce unknown SNMP types to a string; the previous "return raw
-		// interface{}" path produced values that callers (Prometheus gauge,
-		// JSON encoder, struct decoders) would silently drop or panic on.
-		// Stringifying gives a deterministic representation we can log,
-		// store, and surface in the UI.
-		if variable.Value == nil {
-			return ""
-		}
-		return fmt.Sprintf("%v", variable.Value)
+		return fmt.Sprintf("%v", value)
 	}
 }
 
