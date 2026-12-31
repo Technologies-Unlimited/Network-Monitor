@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -230,6 +231,9 @@ func (c *Client) doGraphQLRequest(path string, query string, variables map[strin
 	if len(result.Errors) > 0 {
 		return &result, fmt.Errorf("GraphQL error: %s", result.Errors[0].Message)
 	}
+	if result.Error != "" {
+		return &result, fmt.Errorf("ThothOS error: %s", result.Error)
+	}
 
 	return &result, nil
 }
@@ -389,6 +393,9 @@ func (c *Client) ReportMonitoringResults(proxyName string, results []MonitoringR
 	}
 	input := map[string]interface{}{
 		"results": results,
+		// Each change is told by ReportDeviceEvents, so ThothOS raises nothing from
+		// this report. An older ThothOS ignores the field and still does.
+		"eventsVersion": DeviceEventsVersion,
 	}
 	if proxyName != "" {
 		input["proxyName"] = proxyName
@@ -420,6 +427,69 @@ func (c *Client) ReportMonitoringResults(proxyName string, results []MonitoringR
 		Bool("success", report.Success).
 		Msg("Reported monitoring results to ThothOS")
 	return report, nil
+}
+
+// ErrDeviceEventsUnknown means this ThothOS is from before device events. It still
+// raises every change from the 30 second report.
+var ErrDeviceEventsUnknown = errors.New("this ThothOS does not take device events")
+
+// ReportDeviceEvents sends messages about changes, oldest first. Single-shot, like
+// ReportMonitoringResults: the caller keeps the messages until ThothOS names them
+// in its answer. companyId is not sent, for the reason given there.
+func (c *Client) ReportDeviceEvents(proxyName string, events []DeviceEvent) (*DeviceEventsResult, error) {
+	query := `mutation reportDeviceEvents($input: DeviceEventsInput!) {
+		reportDeviceEvents(input: $input) {
+			success
+			version
+			received
+			refused { id reason }
+		}
+	}`
+
+	input := map[string]interface{}{
+		"version": DeviceEventsVersion,
+		"events":  events,
+	}
+	if proxyName != "" {
+		input["proxyName"] = proxyName
+	}
+
+	resp, err := c.doGraphQLOnce("network-administration/results", query, map[string]interface{}{"input": input})
+	if err != nil {
+		if resp != nil && strings.Contains(resp.Error, "Resolver for reportDeviceEvents not found") {
+			return nil, ErrDeviceEventsUnknown
+		}
+		return nil, err
+	}
+
+	data, ok := resp.Data["reportDeviceEvents"].(map[string]interface{})
+	if !ok {
+		return nil, fmt.Errorf("unexpected response format")
+	}
+	result := &DeviceEventsResult{}
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read device events result: %w", err)
+	}
+	if err := json.Unmarshal(jsonData, result); err != nil {
+		return nil, fmt.Errorf("failed to parse device events result: %w", err)
+	}
+	return result, nil
+}
+
+// GetICMPMonitors fetches the ping targets (paged until a short page).
+func (c *Client) GetICMPMonitors() ([]ICMPMonitor, error) {
+	query := `query getICMPMonitorsForCompany($companyId: String!, $limit: Int, $skip: Int) {
+		getICMPMonitorsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
+			_id
+			targetIp
+			networkInventoryId
+			enabled
+			proxyId
+		}
+	}`
+
+	return fetchIPAMPages[ICMPMonitor](c, "network-administration/icmp", query, "getICMPMonitorsForCompany", "ICMP monitor")
 }
 
 // GetICMPMonitoringTemplates fetches ICMP monitoring templates (threshold configs)

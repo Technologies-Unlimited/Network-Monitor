@@ -86,15 +86,30 @@ func applyConfigFromClient(db *gorm.DB, client *thothos.Client) ApplyResult {
 		res.Warnings = append(res.Warnings, tmplWarns...)
 	}
 
-	icmpSecs, snmpSecs, pingSecs, intervalWarns := applyPollingIntervals(client)
+	icmpPolling, err := client.GetICMPPollingTemplates()
+	if err != nil {
+		res.Warnings = append(res.Warnings, "ICMP polling templates: "+err.Error())
+	}
+	icmpSecs, snmpSecs, pingSecs, intervalWarns := applyPollingIntervals(client, icmpPolling)
 	res.ICMPIntervalSeconds = icmpSecs
 	res.SNMPIntervalSeconds = snmpSecs
 	res.PingTimeoutSeconds = pingSecs
 	res.Warnings = append(res.Warnings, intervalWarns...)
 
-	lossThreshold, lossWarns := applyLossThreshold(client)
-	res.ICMPLossThreshold = lossThreshold
-	res.Warnings = append(res.Warnings, lossWarns...)
+	icmpMonitoring, monitoringErr := client.GetICMPMonitoringTemplates()
+	if monitoringErr != nil {
+		res.Warnings = append(res.Warnings, "ICMP monitoring templates: "+monitoringErr.Error())
+	}
+	res.ICMPLossThreshold = applyLossThreshold(icmpMonitoring)
+
+	// Only from a complete pull: half of it would drop limits that are still set.
+	if err == nil && monitoringErr == nil {
+		if monitors, monitorsErr := client.GetICMPMonitors(); monitorsErr != nil {
+			res.Warnings = append(res.Warnings, "ICMP monitors: "+monitorsErr.Error())
+		} else if tracker := getDeviceEvents(); tracker != nil {
+			tracker.SetPolicies(deviceEventPolicies(client.GetProxyID(), monitors, icmpMonitoring, icmpPolling))
+		}
+	}
 
 	// IPAM: fetched but served live; no local IPAM model in this stage.
 	if ipam, err := client.GetIPAMConfig(); err != nil {
@@ -320,21 +335,17 @@ func upsertSNMPTemplate(db *gorm.DB, companyID, thothosID, name, description, ve
 // interval across templates wins — freshest monitoring — floored at
 // minPollInterval. Returns the applied seconds for honest reporting; a zero
 // means "no template frequency found, collector default unchanged".
-func applyPollingIntervals(client *thothos.Client) (icmpSecs, snmpSecs, pingTimeoutSecs int, warnings []string) {
+func applyPollingIntervals(client *thothos.Client, icmpPolling []thothos.ICMPPollingTemplate) (icmpSecs, snmpSecs, pingTimeoutSecs int, warnings []string) {
 	var icmpInterval, pingTimeout time.Duration
-	if tmpls, err := client.GetICMPPollingTemplates(); err != nil {
-		warnings = append(warnings, "ICMP polling templates: "+err.Error())
-	} else {
-		for _, t := range tmpls {
-			d := icmpTemplateInterval(t)
-			if d <= 0 {
-				continue
-			}
-			if icmpInterval == 0 || d < icmpInterval {
-				icmpInterval = d
-				if t.Timeout > 0 {
-					pingTimeout = time.Duration(t.Timeout) * time.Second
-				}
+	for _, t := range icmpPolling {
+		d := icmpTemplateInterval(t)
+		if d <= 0 {
+			continue
+		}
+		if icmpInterval == 0 || d < icmpInterval {
+			icmpInterval = d
+			if t.Timeout > 0 {
+				pingTimeout = time.Duration(t.Timeout) * time.Second
 			}
 		}
 	}
@@ -399,11 +410,7 @@ func applyPollingIntervals(client *thothos.Client) (icmpSecs, snmpSecs, pingTime
 //
 // Before this, the ThothOS icmpLossThreshold field had no enforcement point at
 // all: the poller only knew binary up/down and discarded packet loss entirely.
-func applyLossThreshold(client *thothos.Client) (threshold float64, warnings []string) {
-	tmpls, err := client.GetICMPMonitoringTemplates()
-	if err != nil {
-		return 0, []string{"ICMP monitoring templates: " + err.Error()}
-	}
+func applyLossThreshold(tmpls []thothos.ICMPMonitoringTemplate) float64 {
 	var best float64
 	for _, t := range tmpls {
 		v := t.ICMPLossThreshold
@@ -415,12 +422,12 @@ func applyLossThreshold(client *thothos.Client) (threshold float64, warnings []s
 		}
 	}
 	if best <= 0 {
-		return 0, warnings
+		return 0
 	}
 	if lc := GetCollectors(); lc != nil && lc.ICMP != nil {
 		lc.ICMP.SetLossThreshold(best)
 	}
-	return best, warnings
+	return best
 }
 
 // icmpTemplateInterval derives the poll interval from an ICMP polling template,

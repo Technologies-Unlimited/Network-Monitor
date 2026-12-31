@@ -191,6 +191,8 @@ func StartThothOSSession(cfg ThothOSSessionConfig) (*thothos.ProxyConfig, error)
 		// router on the buyer's LAN is invisible in ThothOS; the only NM->ThothOS
 		// data was the 5-scalar heartbeat.
 		startResultsReporter(ctx, cfg)
+		// Tell ThothOS of each change that lasted, in one message (device_events.go).
+		startDeviceEventSender(ctx, cfg)
 		runHeartbeatLoop(ctx, cfg, interval)
 	})
 

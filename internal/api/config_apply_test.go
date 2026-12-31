@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/deviceevents"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/middleware"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/server"
@@ -164,6 +165,43 @@ func TestApplyConfigAppliesLossThreshold(t *testing.T) {
 	}
 	if resEmpty.ICMPLossThreshold != 0 {
 		t.Errorf("ApplyResult.ICMPLossThreshold=%v want 0 (no template threshold found)", resEmpty.ICMPLossThreshold)
+	}
+}
+
+// TestApplyConfigHandsLimitsToDeviceEvents: a template's limit decides what the tracker
+// tells ThothOS, and a pull that fails halfway leaves the limits as they were.
+func TestApplyConfigHandsLimitsToDeviceEvents(t *testing.T) {
+	withLiveCollectors(t)
+	db := newEventsDB(t)
+	if err := models.SetDeviceAlertSettings(db, models.DeviceAlertSettings{WaitSeconds: 1, FlapChanges: 4, FlapMinutes: 10}); err != nil {
+		t.Fatal(err)
+	}
+	tracker := deviceevents.New(db, func() string { return "c1" })
+	SetDeviceEvents(tracker)
+	t.Cleanup(func() { SetDeviceEvents(nil) })
+
+	fake := newFakeConfigThothOS(t, map[string]string{
+		"getICMPMonitorsForCompany":            `[{"_id":"1","targetIp":"192.0.2.1","networkInventoryId":"inv-1"}]`,
+		"getICMPMonitoringTemplatesForCompany": `[{"_id":"t1","networkInventoryIds":["inv-1"],"icmpLatencyThreshold":100,"icmpLossThreshold":50}]`,
+	})
+	applyConfigFromClient(db, fake.client(t))
+	fake.ops["getICMPMonitorsForCompany"] = `null`
+	if res := applyConfigFromClient(db, fake.client(t)); len(res.Warnings) == 0 {
+		t.Fatal("a failed pull must be reported")
+	}
+
+	device := &models.Device{ID: "d1", Hostname: "Router 1", IPAddress: "192.0.2.1"}
+	for range 2 {
+		tracker.ObserveLatency(device, 250)
+		tracker.ObserveStatus(device, true, 0)
+		time.Sleep(time.Second)
+	}
+	var events []models.DeviceEvent
+	if err := db.Find(&events).Error; err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Kind != "limit_crossed" || events[0].LimitValue != 100 {
+		t.Fatalf("events = %+v, want the latency limit crossed", events)
 	}
 }
 

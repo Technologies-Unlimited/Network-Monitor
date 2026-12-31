@@ -65,6 +65,16 @@ type ICMPMonitoringTemplate struct {
 	LinkedPollingTemplateID string   `json:"linkedPollingTemplateId,omitempty"`
 }
 
+// ICMPMonitor from ThothOS: one ping target. It links an address to a device in
+// the inventory, and so to the templates that list that device.
+type ICMPMonitor struct {
+	ID                 string `json:"_id"`
+	TargetIP           string `json:"targetIp"`
+	NetworkInventoryID string `json:"networkInventoryId,omitempty"`
+	Enabled            *bool  `json:"enabled,omitempty"` // absent means on
+	ProxyID            string `json:"proxyId,omitempty"`
+}
+
 // ICMPPollingTemplate from ThothOS (polling frequency configuration)
 type ICMPPollingTemplate struct {
 	ID               string       `json:"_id"`
@@ -194,6 +204,8 @@ type GraphQLRequest struct {
 type GraphQLResponse struct {
 	Data   map[string]interface{} `json:"data,omitempty"`
 	Errors []GraphQLError         `json:"errors,omitempty"`
+	// Error is a refusal from before the operation ran, like one ThothOS does not know.
+	Error string `json:"error,omitempty"`
 }
 
 // GraphQLError represents a GraphQL error
@@ -259,6 +271,60 @@ type MonitoringResult struct {
 type MonitoringReportResult struct {
 	Success  bool `json:"success"`
 	Upserted int  `json:"upserted"`
+}
+
+// ================================
+// Device events (NM -> ThothOS, one message per change)
+// ================================
+
+// DeviceEventsVersion is the message version this monitor speaks. ThothOS
+// describes the message in src/lib/entities/network-administration/deviceEventMessage.ts;
+// the types here mirror it.
+const DeviceEventsVersion = 1
+
+// DeviceEventDevice says which device a message is about.
+type DeviceEventDevice struct {
+	ID        string `json:"id"` // the monitor's own, which outlives a rename
+	Name      string `json:"name"`
+	IPAddress string `json:"ipAddress"`
+	Type      string `json:"type,omitempty"`
+}
+
+// DeviceEvent is one change, as reportDeviceEvents takes it.
+type DeviceEvent struct {
+	ID    string `json:"id"`    // sent again with the same ID, it counts once
+	Order int64  `json:"order"` // only grows for one device; an older one raises nothing
+	// Device is nil for a message about every device at once. DeviceCount then says
+	// how many went down (or came back) together.
+	Device      *DeviceEventDevice `json:"device,omitempty"`
+	DeviceCount int                `json:"deviceCount,omitempty"`
+	// Kind is down, up, flapping, settled, limit_crossed or limit_cleared.
+	Kind string `json:"kind"`
+	At   string `json:"at"`
+	// PreviousState is what was told before: up, down or flapping. Empty for a
+	// device ThothOS was never told about.
+	PreviousState string `json:"previousState,omitempty"`
+	// State is the one a settled device ended in.
+	State string `json:"state,omitempty"`
+	// Drops is how often the device went down since Since.
+	Drops int    `json:"drops,omitempty"`
+	Since string `json:"since,omitempty"`
+	// Metric is latencyMs or packetLossPct, for the two limit kinds only.
+	Metric string   `json:"metric,omitempty"`
+	Value  *float64 `json:"value,omitempty"`
+	Limit  *float64 `json:"limit,omitempty"`
+}
+
+// DeviceEventsResult is ThothOS's answer. A message named in either list is done
+// with; any other is to be sent again.
+type DeviceEventsResult struct {
+	Success  bool     `json:"success"`
+	Version  int      `json:"version"`
+	Received []string `json:"received"`
+	Refused  []struct {
+		ID     string `json:"id"`
+		Reason string `json:"reason"`
+	} `json:"refused"`
 }
 
 // ================================

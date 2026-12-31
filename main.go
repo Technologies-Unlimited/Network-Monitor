@@ -23,6 +23,7 @@ import (
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/alerting"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/api"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/database"
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/deviceevents"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/envcfg"
 	nodeGrpc "github.com/Technologies-Unlimited/Network-Proxy/internal/grpc"
 	pb "github.com/Technologies-Unlimited/Network-Proxy/internal/grpc/pb/node"
@@ -195,6 +196,17 @@ func runServer(cmd *cobra.Command, args []string) {
 		log.Error().Err(err).Msg("Failed to seed default devices/alert rules")
 	}
 
+	// Find the changes ThothOS is told about, in what the ICMP collector sees. Made
+	// before the first ThothOS session, which sends them. Connected to no company, it
+	// follows nothing.
+	deviceEvents := deviceevents.New(db, func() string {
+		if ctx := middleware.GetGlobalAuthContext(); ctx != nil {
+			return ctx.CompanyID
+		}
+		return ""
+	})
+	api.SetDeviceEvents(deviceEvents)
+
 	// Initialize server
 	srv := server.New(db)
 
@@ -334,6 +346,7 @@ func runServer(cmd *cobra.Command, args []string) {
 	// data to evaluate against and Prometheus /metrics is empty.
 	metricsRegistry := metrics.NewRegistry()
 	icmpCollector := icmp.NewCollector(metricsRegistry, db)
+	icmpCollector.SetObserver(deviceEvents)
 	snmpCollector := snmp.NewCollector(metricsRegistry, db)
 	collectors := collector.New(icmpCollector, snmpCollector)
 
