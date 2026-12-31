@@ -535,9 +535,16 @@ func TestHeartbeatTellsOfNewSettings(t *testing.T) {
 		}
 		return len(fake.heartbeat), len(fake.pulls), fake.heartbeat[len(fake.heartbeat)-1]["configVersion"]
 	}
-	eventually(t, "five heartbeats", func() bool { n, _, _ := beats(); return n >= 5 })
-	if _, pulls, version := beats(); pulls != 1 || version != heldConfigVersion(db, "c1") {
-		t.Errorf("%d pulls while nothing changed; the heartbeat says version %v", pulls, version)
+	more := func(n int) {
+		t.Helper()
+		from, _, _ := beats()
+		eventually(t, "a heartbeat", func() bool { now, _, _ := beats(); return now >= from+n })
+	}
+	more(3) // one that went out before the first pull was stored may have asked for a second
+	_, before, _ := beats()
+	more(5)
+	if _, pulls, version := beats(); pulls != before || version != heldConfigVersion(db, "c1") {
+		t.Errorf("%d more pulls while nothing changed; the heartbeat says version %v", pulls-before, version)
 	}
 	fake.set("Moved", "devices", "d-switch", "name")
 	eventually(t, "the change", func() bool { return deviceAt(t, db, "10.0.0.1").Hostname == "Moved" })
