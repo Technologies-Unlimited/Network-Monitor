@@ -1,7 +1,9 @@
 package icmp
 
 import (
+	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -319,6 +321,44 @@ func TestRttMillisPreservesSubMillisecond(t *testing.T) {
 			// Guard against a regression to integer truncation.
 			if tc.rtt < time.Millisecond && got == 0 {
 				t.Errorf("sub-millisecond RTT %v truncated to 0ms", tc.rtt)
+			}
+		})
+	}
+}
+
+// TestAResultForARemovedDeviceIsDropped: a ping still running when its device is
+// removed or edited must not bring back the sample that was just forgotten.
+func TestAResultForARemovedDeviceIsDropped(t *testing.T) {
+	c := NewCollector(icmpLeakReg, newPollerTestDB(t))
+	for _, address := range []string{"127.0.0.1", "no such name"} {
+		c.pollDevice(context.Background(), &models.Device{ID: "gone", Hostname: "gone", IPAddress: address, PingCount: 1, PingTimeout: 1})
+		if _, ok := icmpLeakReg.StatusSampledAt("gone", address); ok {
+			t.Errorf("a removed device at %q got a status sample", address)
+		}
+	}
+}
+
+// TestPollGaps covers what the results reporter tells ThothOS about the time between
+// two checks of a device.
+func TestPollGaps(t *testing.T) {
+	for name, tc := range map[string]struct {
+		interval, timeout, devices int
+		want                       time.Duration
+	}{
+		"the default":                   {0, 0, 1, time.Minute},
+		"a faster device":               {10, 0, 1, 10 * time.Second},
+		"a slower device":               {3600, 0, 1, time.Hour},
+		"1,000 devices, 5 seconds each": {0, 0, 1000, time.Minute},
+		"1,500 devices, a minute each":  {0, 57, 1500, 16 * time.Minute},
+		"a device set to two days":      {48 * 3600, 0, 1, 12 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewCollector(nil, nil)
+			for i := range tc.devices {
+				c.AddDevice(&models.Device{ID: strconv.Itoa(i), ICMPInterval: tc.interval, PingTimeout: tc.timeout})
+			}
+			if got := c.PollGaps()["0"]; got != tc.want {
+				t.Errorf("PollGaps = %s, want %s", got, tc.want)
 			}
 		})
 	}

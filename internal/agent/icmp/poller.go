@@ -185,12 +185,23 @@ func (c *Collector) intervals() map[*models.Device]time.Duration {
 	defer c.mu.RUnlock()
 	intervals := make(map[*models.Device]time.Duration, len(c.devices))
 	for _, device := range c.devices {
-		intervals[device] = defaultICMPInterval
-		if device.ICMPInterval > 0 {
-			intervals[device] = time.Duration(device.ICMPInterval) * time.Second
-		}
+		intervals[device] = schedule.Interval(device.ICMPInterval, defaultICMPInterval)
 	}
 	return intervals
+}
+
+// PollGaps returns, by device ID, the longest usual time between two pings of a device.
+func (c *Collector) PollGaps() map[string]time.Duration {
+	intervals := c.intervals()
+	slowest := make(map[*models.Device]time.Duration, len(intervals))
+	for device := range intervals {
+		_, slowest[device] = pingParams(device, time.Second)
+	}
+	gaps := make(map[string]time.Duration, len(intervals))
+	for device, gap := range schedule.Gaps(maxConcurrentPings, intervals, slowest) {
+		gaps[device.ID] = gap
+	}
+	return gaps
 }
 
 // checkPrivilege verifies (once) that pro-bing can run a privileged pinger
@@ -242,6 +253,10 @@ func probePrivilege() error {
 func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 	pinger, err := probing.NewPinger(device.IPAddress)
 	if err != nil {
+		// A name lookup can take seconds: the device may be gone, or we may be stopping.
+		if ctx.Err() != nil || !c.monitored(device) {
+			return
+		}
 		log.Error().Err(err).Str("device", device.Hostname).Msg("Failed to create pinger")
 		c.metrics.RecordPingFailure(device.ID, device.IPAddress)
 		c.recordDown(device)

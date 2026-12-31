@@ -126,12 +126,36 @@ func (c *Collector) intervals() map[*SNMPDevice]time.Duration {
 	defer c.mu.RUnlock()
 	intervals := make(map[*SNMPDevice]time.Duration, len(c.devices))
 	for _, device := range c.devices {
-		intervals[device] = defaultInterval
-		if device.Device.SNMPInterval > 0 {
-			intervals[device] = time.Duration(device.Device.SNMPInterval) * time.Second
-		}
+		intervals[device] = schedule.Interval(device.Device.SNMPInterval, defaultInterval)
 	}
 	return intervals
+}
+
+// PollGaps returns, by device ID, the longest usual time between two polls of a device.
+func (c *Collector) PollGaps() map[string]time.Duration {
+	intervals := c.intervals()
+	slowest := make(map[*SNMPDevice]time.Duration, len(intervals))
+	for device := range intervals {
+		timeout, retries := pollParams(device.Device)
+		slowest[device] = time.Duration(retries+1) * timeout
+	}
+	gaps := make(map[string]time.Duration, len(intervals))
+	for device, gap := range schedule.Gaps(maxConcurrentPolls, intervals, slowest) {
+		gaps[device.Device.ID] = gap
+	}
+	return gaps
+}
+
+// pollParams is how long a device has for one answer, and how often it is asked again.
+func pollParams(device *models.Device) (timeout time.Duration, retries int) {
+	timeout, retries = defaultTimeout, defaultRetries
+	if device.SNMPTimeout > 0 {
+		timeout = time.Duration(device.SNMPTimeout) * time.Second
+	}
+	if device.SNMPTries > 0 {
+		retries = device.SNMPTries - 1
+	}
+	return timeout, retries
 }
 
 // monitored reports whether device is still the one registered under its ID. One that
@@ -153,16 +177,9 @@ func (c *Collector) pollDevice(ctx context.Context, snmpDevice *SNMPDevice) {
 		Port:      port,
 		Community: template.Community,
 		Version:   c.getSNMPVersion(template.Version),
-		Timeout:   defaultTimeout,
-		Retries:   defaultRetries,
 		Context:   ctx,
 	}
-	if device.SNMPTimeout > 0 {
-		snmpClient.Timeout = time.Duration(device.SNMPTimeout) * time.Second
-	}
-	if device.SNMPTries > 0 {
-		snmpClient.Retries = device.SNMPTries - 1
-	}
+	snmpClient.Timeout, snmpClient.Retries = pollParams(device)
 
 	// Configure SNMPv3 if needed
 	if template.Version == "v3" {

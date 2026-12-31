@@ -152,7 +152,7 @@ func TestPollReadsADevice(t *testing.T) {
 			t.Errorf("%s = %v, want %v", name, got, want)
 		}
 	}
-	if !snmpLeakReg.HasStatusSample(device.ID) || snmpLeakReg.HasPingSample(device.ID) {
+	if _, seen := snmpLeakReg.StatusSampledAt(device.ID, device.IPAddress); !seen || snmpLeakReg.HasPingSample(device.ID, device.IPAddress) {
 		t.Error("an answer over SNMP must give a status and no ping")
 	}
 
