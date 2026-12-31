@@ -52,8 +52,8 @@ type Tracker struct {
 
 	mu       sync.Mutex
 	limits   Limits
-	fallback time.Duration // the wait of a device without a policy of its own, 0 = limits.Wait
-	policies map[string]Policy
+	fallback time.Duration     // the wait of a device without a policy of its own, 0 = limits.Wait
+	policies map[string]Policy // nil until the first config pull of this run
 	// following is the company the maps below belong to.
 	following string
 	devices   map[string]*device
@@ -133,7 +133,8 @@ func (t *Tracker) ObserveStatus(d *models.Device, up bool, lossPct float64) {
 	}
 
 	c := &change{company: t.following, touched: map[string]*device{}}
-	switch known.Status.read(!up, at, limits) {
+	status := known.Status.read(!up, at, limits)
+	switch status {
 	case changed:
 		if up {
 			t.cameUp(c, d, known)
@@ -153,14 +154,28 @@ func (t *Tracker) ObserveStatus(d *models.Device, up bool, lossPct float64) {
 			Drops: known.Status.Drops, Since: &began,
 		})
 		known.Status.tell(!up)
+		if up && known.WithNetwork {
+			// The network is there again. The devices lost with this one were told down
+			// already; from here on each is followed by itself.
+			for id, other := range t.devices {
+				if other.WithNetwork {
+					other.WithNetwork = false
+					c.touched[id] = other
+				}
+			}
+		}
 		known.WithNetwork = false
 	}
-	// A device lost with the whole network lost all its packets too: that is not a
-	// second thing to tell.
-	if !known.WithNetwork {
-		c.limit(d, known, &known.Loss, "packetLossPct", &lossPct, policy.LossLimitPct, at, limits)
+	// Until ThothOS has said what the limits are, what is known of them stays as it was:
+	// the first pings after a start come before the first config pull.
+	if t.policies != nil {
+		// A device lost with the whole network lost all its packets too: that is not a
+		// second thing to tell, nor is it while wentDown waits to know which it is.
+		if waits := status == changed && known.Status.pending(); !known.WithNetwork && !waits {
+			c.limit(d, known, &known.Loss, "packetLossPct", &lossPct, policy.LossLimitPct, at, limits)
+		}
+		c.limit(d, known, &known.Latency, "latencyMs", latencyMs, policy.LatencyLimitMs, at, limits)
 	}
-	c.limit(d, known, &known.Latency, "latencyMs", latencyMs, policy.LatencyLimitMs, at, limits)
 
 	if known.Status.Count == 1 {
 		c.touched[d.ID] = known // a new state, or the first ping of this run

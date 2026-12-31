@@ -260,6 +260,39 @@ func TestEverythingDownAtOnceIsOneMessage(t *testing.T) {
 	}
 }
 
+// TestADeviceBackBeforeTheOthersIsToldDownAgain: it came back bouncing, and settled
+// while the devices lost with it stayed away.
+func TestADeviceBackBeforeTheOthersIsToldDownAgain(t *testing.T) {
+	r := newRig(t, 3)
+	r.tick(5)
+	r.tick(5, "d1", "d2", "d3")
+	for range 3 {
+		r.tick(1, "d2", "d3")
+		r.tick(1, "d1", "d2", "d3")
+	}
+	r.tick(25, "d2", "d3")
+	r.told(" down", "d1 flapping", "d1 settled")
+	r.tick(5, "d1", "d2", "d3")
+	r.told(" down", "d1 flapping", "d1 settled", "d1 down")
+	r.tick(10, "d3")
+	r.told(" down", "d1 flapping", "d1 settled", "d1 down", "d1 up", "d2 up")
+}
+
+// TestTheWholeNetworkIsNotAlsoALimitCrossed: the network goes in the middle of a cycle,
+// so the first device to miss two pings waits for the other's.
+func TestTheWholeNetworkIsNotAlsoALimitCrossed(t *testing.T) {
+	r := newRig(t, 2)
+	r.tracker.ApplySettings(models.DeviceAlertSettings{WaitSeconds: 30, FlapChanges: 4, FlapMinutes: 10})
+	limit := 20.0
+	r.tracker.SetPolicies(map[string]Policy{"192.0.2.1": {LossLimitPct: &limit}, "192.0.2.2": {LossLimitPct: &limit}}, 0)
+	r.devices[0], r.devices[1] = r.devices[1], r.devices[0] // d2 answers, and then d1 does not
+	r.tick(5)
+	r.tick(1, "d1")
+	r.devices[0], r.devices[1] = r.devices[1], r.devices[0]
+	r.tick(5, "d1", "d2")
+	r.told(" down")
+}
+
 func TestOneOfManyDownIsToldByItself(t *testing.T) {
 	r := newRig(t, 5)
 	r.tick(5)
@@ -297,6 +330,27 @@ func TestALimitIsToldWhenItIsCrossedAndWhenItClears(t *testing.T) {
 	if rows[0].Metric != "latencyMs" || rows[0].Value != 340 || rows[0].LimitValue != 100 || rows[1].Value != 100 {
 		t.Errorf("limit messages = %+v", rows)
 	}
+}
+
+// TestACrossedLimitIsNotToldAgainAfterARestart: the first pings after a start come
+// before ThothOS has said what the limits are.
+func TestACrossedLimitIsNotToldAgainAfterARestart(t *testing.T) {
+	r := newRig(t, 2)
+	limit := 100.0
+	limits := map[string]Policy{"192.0.2.1": {LatencyLimitMs: &limit}}
+	r.tracker.SetPolicies(limits, 0)
+	r.latency["d1"] = 340
+	r.tick(5)
+	r.told("d1 limit_crossed")
+
+	r.restart()
+	r.tick(1)
+	r.tracker.SetPolicies(limits, 0)
+	r.tick(10)
+	r.told("d1 limit_crossed")
+	r.latency["d1"] = 20
+	r.tick(5)
+	r.told("d1 limit_crossed", "d1 limit_cleared")
 }
 
 func TestAnotherCompanyIsToldAfresh(t *testing.T) {
