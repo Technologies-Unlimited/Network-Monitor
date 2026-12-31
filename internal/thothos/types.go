@@ -12,6 +12,9 @@ type ApiKeyValidationResponse struct {
 	ProxyID     string   `json:"proxyId,omitempty"`
 	ExpiresAt   string   `json:"expiresAt,omitempty"`
 	Error       string   `json:"error,omitempty"`
+	// Refused: ThothOS itself says that it does not accept this key (not that it is busy,
+	// or that the plan does not include it).
+	Refused bool `json:"-"`
 }
 
 // ProxyConfig represents the proxy configuration from ThothOS
@@ -31,18 +34,23 @@ type ProxyConfig struct {
 	ApiKeyID      string     `json:"apiKeyId,omitempty"`
 	CreatedAt     time.Time  `json:"createdAt"`
 	UpdatedAt     time.Time  `json:"updatedAt"`
+	// CurrentConfigVersion is in the answer to a heartbeat: the version a pull would give
+	// now (PullMonitorConfig). Empty from a ThothOS that is older than that.
+	CurrentConfigVersion string `json:"currentConfigVersion,omitempty"`
 }
 
 // ================================
 // Time Interval for polling configurations
 // ================================
 
+// Every number ThothOS stores may be a fraction, so the settings below read them as such.
+
 // TimeInterval represents a time duration broken into components
 type TimeInterval struct {
-	Days    int `json:"days"`
-	Hours   int `json:"hours"`
-	Minutes int `json:"minutes"`
-	Seconds int `json:"seconds"`
+	Days    float64 `json:"days"`
+	Hours   float64 `json:"hours"`
+	Minutes float64 `json:"minutes"`
+	Seconds float64 `json:"seconds"`
 }
 
 // ================================
@@ -52,39 +60,23 @@ type TimeInterval struct {
 // ICMPMonitoringTemplate from ThothOS (threshold configuration)
 type ICMPMonitoringTemplate struct {
 	ID                      string   `json:"_id"`
-	CompanyID               string   `json:"companyId"`
 	TemplateName            string   `json:"templateName"`
 	TemplateDescription     string   `json:"templateDescription"`
 	ICMPLossThreshold       float64  `json:"icmpLossThreshold"`
 	ICMPLatencyThreshold    float64  `json:"icmpLatencyThreshold"`
-	ManufacturerID          string   `json:"manufacturerId,omitempty"`
-	ModelNameID             string   `json:"modelNameId,omitempty"`
-	ProductID               string   `json:"productId,omitempty"`
-	StockIDs                []string `json:"stockIds,omitempty"`
 	NetworkInventoryIDs     []string `json:"networkInventoryIds,omitempty"`
 	LinkedPollingTemplateID string   `json:"linkedPollingTemplateId,omitempty"`
-}
-
-// ICMPMonitor from ThothOS: one ping target. It links an address to a device in
-// the inventory, and so to the templates that list that device.
-type ICMPMonitor struct {
-	ID                 string `json:"_id"`
-	TargetIP           string `json:"targetIp"`
-	NetworkInventoryID string `json:"networkInventoryId,omitempty"`
-	Enabled            *bool  `json:"enabled,omitempty"` // absent means on
-	ProxyID            string `json:"proxyId,omitempty"`
 }
 
 // ICMPPollingTemplate from ThothOS (polling frequency configuration)
 type ICMPPollingTemplate struct {
 	ID               string       `json:"_id"`
-	CompanyID        string       `json:"companyId"`
 	ICMPTemplateID   string       `json:"icmpTemplateId"`
 	Name             string       `json:"name"`
 	Description      string       `json:"description"`
-	Frequency        int          `json:"frequency"`
-	Timeout          int          `json:"timeout"`
-	Retries          int          `json:"retries"`
+	Frequency        float64      `json:"frequency"`
+	Timeout          float64      `json:"timeout"`
+	Retries          float64      `json:"retries"`
 	PollingFrequency TimeInterval `json:"pollingFrequency"`
 	DowntimeTrigger  TimeInterval `json:"downtimeTrigger"`
 }
@@ -105,47 +97,34 @@ type OID struct {
 	ProductID      string `json:"productId,omitempty"`
 }
 
-// SNMPv2Community from ThothOS (community settings)
+// SNMPv2Community from ThothOS: one SNMP v2 login that a template uses.
 type SNMPv2Community struct {
-	ID             string `json:"_id"`
-	CompanyID      string `json:"companyId"`
-	CommunityName  string `json:"communityName"`
-	ReadCommunity  string `json:"readCommunity"`
-	WriteCommunity string `json:"writeCommunity"`
-	Description    string `json:"description"`
-	ManufacturerID string `json:"manufacturerId,omitempty"`
-	ModelID        string `json:"modelId,omitempty"`
-	ProductID      string `json:"productId,omitempty"`
+	ID            string `json:"_id"`
+	CommunityName string `json:"communityName"`
+	ReadCommunity string `json:"readCommunity,omitempty"`
+	// Saved stands in for the login once it has been taken out (WithoutLogins).
+	Saved bool `json:"saved,omitempty"`
 }
 
-// SNMPv3Community from ThothOS (v3 security settings)
+// SNMPv3Community from ThothOS: one SNMP v3 login that a template uses.
 type SNMPv3Community struct {
 	ID                 string `json:"_id"`
-	CompanyID          string `json:"companyId"`
 	CommunityName      string `json:"communityName"`
-	UserName           string `json:"userName"`
+	UserName           string `json:"userName,omitempty"`
 	AuthMethod         string `json:"authMethod"`
-	AuthPassword       string `json:"authPassword"`
+	AuthPassword       string `json:"authPassword,omitempty"`
 	EncryptionMethod   string `json:"encryptionMethod"`
-	EncryptionPassword string `json:"encryptionPassword"`
-	Description        string `json:"description"`
-	ManufacturerID     string `json:"manufacturerId,omitempty"`
-	ModelID            string `json:"modelId,omitempty"`
-	ProductID          string `json:"productId,omitempty"`
+	EncryptionPassword string `json:"encryptionPassword,omitempty"`
+	Saved              bool   `json:"saved,omitempty"`
 }
 
 // SNMPv2Template from ThothOS (monitoring template)
 type SNMPv2Template struct {
 	ID                      string   `json:"_id"`
-	CompanyID               string   `json:"companyId"`
 	TemplateName            string   `json:"templateName"`
 	Description             string   `json:"description"`
 	SNMPv2SettingID         string   `json:"snmpv2SettingId"`
 	OIDIDs                  []string `json:"oidIds,omitempty"`
-	ManufacturerID          string   `json:"manufacturerId,omitempty"`
-	ModelNameID             string   `json:"modelNameId,omitempty"`
-	ProductID               string   `json:"productId,omitempty"`
-	StockIDs                []string `json:"stockIds,omitempty"`
 	NetworkInventoryIDs     []string `json:"networkInventoryIds,omitempty"`
 	LinkedPollingTemplateID string   `json:"linkedPollingTemplateId,omitempty"`
 }
@@ -153,15 +132,10 @@ type SNMPv2Template struct {
 // SNMPv3Template from ThothOS (monitoring template)
 type SNMPv3Template struct {
 	ID                      string   `json:"_id"`
-	CompanyID               string   `json:"companyId"`
 	TemplateName            string   `json:"templateName"`
 	Description             string   `json:"description"`
 	SNMPv3SettingID         string   `json:"snmpv3SettingId"`
 	OIDIDs                  []string `json:"oidIds,omitempty"`
-	ManufacturerID          string   `json:"manufacturerId,omitempty"`
-	ModelNameID             string   `json:"modelNameId,omitempty"`
-	ProductID               string   `json:"productId,omitempty"`
-	StockIDs                []string `json:"stockIds,omitempty"`
 	NetworkInventoryIDs     []string `json:"networkInventoryIds,omitempty"`
 	LinkedPollingTemplateID string   `json:"linkedPollingTemplateId,omitempty"`
 }
@@ -169,13 +143,12 @@ type SNMPv3Template struct {
 // SNMPv2PollingTemplate from ThothOS
 type SNMPv2PollingTemplate struct {
 	ID               string       `json:"_id"`
-	CompanyID        string       `json:"companyId"`
 	SNMPv2TemplateID string       `json:"snmpv2TemplateId"`
 	Name             string       `json:"name"`
 	Description      string       `json:"description"`
-	Frequency        int          `json:"frequency"`
-	Timeout          int          `json:"timeout"`
-	Retries          int          `json:"retries"`
+	Frequency        float64      `json:"frequency"`
+	Timeout          float64      `json:"timeout"`
+	Retries          float64      `json:"retries"`
 	PollingFrequency TimeInterval `json:"pollingFrequency"`
 	DowntimeTrigger  TimeInterval `json:"downtimeTrigger"`
 }
@@ -183,13 +156,12 @@ type SNMPv2PollingTemplate struct {
 // SNMPv3PollingTemplate from ThothOS
 type SNMPv3PollingTemplate struct {
 	ID               string       `json:"_id"`
-	CompanyID        string       `json:"companyId"`
 	SNMPv3TemplateID string       `json:"snmpv3TemplateId"`
 	Name             string       `json:"name"`
 	Description      string       `json:"description"`
-	Frequency        int          `json:"frequency"`
-	Timeout          int          `json:"timeout"`
-	Retries          int          `json:"retries"`
+	Frequency        float64      `json:"frequency"`
+	Timeout          float64      `json:"timeout"`
+	Retries          float64      `json:"retries"`
 	PollingFrequency TimeInterval `json:"pollingFrequency"`
 	DowntimeTrigger  TimeInterval `json:"downtimeTrigger"`
 }
@@ -237,6 +209,8 @@ type HeartbeatStatus struct {
 	Version     string `json:"version,omitempty"`
 	AgentCount  int    `json:"agentCount,omitempty"`
 	DeviceCount int    `json:"deviceCount,omitempty"`
+	// ConfigVersion is the version of ThothOS's settings this monitor works with.
+	ConfigVersion string `json:"configVersion,omitempty"`
 }
 
 // ================================
@@ -332,79 +306,64 @@ type DeviceEventsResult struct {
 
 // SupernetCIDR represents the supernet address and mask
 type SupernetCIDR struct {
-	Address string `json:"address"`
-	Mask    int    `json:"mask"`
+	Address string  `json:"address"`
+	Mask    float64 `json:"mask"`
 }
 
 // Supernet from ThothOS IPAM
 type Supernet struct {
 	ID          string       `json:"_id"`
-	CompanyID   string       `json:"companyId"`
 	Name        string       `json:"name"`
 	Description string       `json:"description,omitempty"`
 	Supernet    SupernetCIDR `json:"supernet"`
-	CreatedAt   string       `json:"createdAt"`
-	UpdatedAt   string       `json:"updatedAt"`
 }
 
 // SubnetCIDR represents the subnet address and mask
 type SubnetCIDR struct {
-	Address string `json:"address"`
-	Mask    int    `json:"mask"`
+	Address string  `json:"address"`
+	Mask    float64 `json:"mask"`
 }
 
 // Subnet from ThothOS IPAM
 type Subnet struct {
 	ID          string     `json:"_id"`
-	CompanyID   string     `json:"companyId"`
 	SupernetID  string     `json:"supernetId"`
 	Name        string     `json:"name"`
 	Description string     `json:"description,omitempty"`
 	Subnet      SubnetCIDR `json:"subnet"`
 	Gateway     string     `json:"gateway"`
-	CreatedAt   string     `json:"createdAt"`
-	UpdatedAt   string     `json:"updatedAt"`
 }
 
 // Pool from ThothOS IPAM
 type Pool struct {
 	ID          string `json:"_id"`
-	CompanyID   string `json:"companyId"`
 	SupernetID  string `json:"supernetId"`
 	SubnetID    string `json:"subnetId"`
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	StartIP     string `json:"startIp"`
 	EndIP       string `json:"endIp"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
 }
 
 // IPAddress from ThothOS IPAM
 type IPAddress struct {
 	ID          string `json:"_id"`
-	CompanyID   string `json:"companyId"`
 	SupernetID  string `json:"supernetId"`
 	SubnetID    string `json:"subnetId"`
 	PoolID      string `json:"poolId"`
 	Address     string `json:"address"`
 	Description string `json:"description"`
 	IsUsed      bool   `json:"isUsed"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
 }
 
 // VLAN from ThothOS IPAM
 type VLAN struct {
-	ID          string `json:"_id"`
-	CompanyID   string `json:"companyId"`
-	SupernetID  string `json:"supernetId"`
-	SubnetID    string `json:"subnetId"`
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	VLANNumber  int    `json:"vlanNumber"`
-	CreatedAt   string `json:"createdAt"`
-	UpdatedAt   string `json:"updatedAt"`
+	ID          string  `json:"_id"`
+	SupernetID  string  `json:"supernetId"`
+	SubnetID    string  `json:"subnetId"`
+	Name        string  `json:"name"`
+	Description string  `json:"description,omitempty"`
+	VLANNumber  float64 `json:"vlanNumber"`
 }
 
 // IPAMConfig is the complete IPAM configuration from ThothOS

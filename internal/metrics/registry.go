@@ -30,6 +30,9 @@ type Registry struct {
 	// HasStatusSample first and treat "not sampled" as UNKNOWN, not down.
 	sampledMu     sync.RWMutex
 	sampledStatus map[string]struct{}
+	// sampledPing is the same for pings: a device that only SNMP watches has a status,
+	// but no latency, loss or ping count.
+	sampledPing map[string]struct{}
 
 	// SNMP metrics
 	SNMPValue   *prometheus.GaugeVec
@@ -46,6 +49,7 @@ type Registry struct {
 func NewRegistry() *Registry {
 	return &Registry{
 		sampledStatus: make(map[string]struct{}),
+		sampledPing:   make(map[string]struct{}),
 
 		DeviceStatus: promauto.NewGaugeVec(
 			prometheus.GaugeOpts{
@@ -161,17 +165,34 @@ func (r *Registry) HasStatusSample(deviceID string) bool {
 // RecordPacketLoss records the ICMP packet-loss percentage (0-100) for a device.
 func (r *Registry) RecordPacketLoss(deviceID, ipAddress string, loss float64) {
 	r.PacketLoss.WithLabelValues(deviceID, ipAddress).Set(loss)
+	r.pinged(deviceID)
+}
+
+func (r *Registry) pinged(deviceID string) {
+	r.sampledMu.Lock()
+	defer r.sampledMu.Unlock()
+	r.sampledPing[deviceID] = struct{}{}
+}
+
+// HasPingSample reports whether the device was ever pinged.
+func (r *Registry) HasPingSample(deviceID string) bool {
+	r.sampledMu.RLock()
+	defer r.sampledMu.RUnlock()
+	_, ok := r.sampledPing[deviceID]
+	return ok
 }
 
 // RecordPingSuccess records a successful ping
 func (r *Registry) RecordPingSuccess(deviceID, ipAddress string, latency float64) {
 	r.PingSuccess.WithLabelValues(deviceID, ipAddress).Inc()
 	r.PingLatency.WithLabelValues(deviceID, ipAddress).Set(latency)
+	r.pinged(deviceID)
 }
 
 // RecordPingFailure records a failed ping
 func (r *Registry) RecordPingFailure(deviceID, ipAddress string) {
 	r.PingFailure.WithLabelValues(deviceID, ipAddress).Inc()
+	r.pinged(deviceID)
 }
 
 // RecordSNMPValue records an SNMP value
@@ -246,5 +267,6 @@ func (r *Registry) ForgetDevice(deviceID string) {
 
 	r.sampledMu.Lock()
 	delete(r.sampledStatus, deviceID)
+	delete(r.sampledPing, deviceID)
 	r.sampledMu.Unlock()
 }

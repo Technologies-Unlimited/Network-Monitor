@@ -30,6 +30,10 @@ func Initialize() (*gorm.DB, error) {
 
 	log.Info().Str("path", dbPath).Msg("Initializing SQLite database")
 
+	if err := models.PrepareFieldKey(dbPath); err != nil {
+		return nil, err
+	}
+
 	// Configure GORM logger
 	gormLogger := logger.New(
 		&gormLogWriter{},
@@ -69,6 +73,9 @@ func Initialize() (*gorm.DB, error) {
 	if err := runMigrations(db); err != nil {
 		return nil, fmt.Errorf("failed to run migrations: %w", err)
 	}
+	if err := sealStoredSecrets(db); err != nil {
+		return nil, fmt.Errorf("failed to encrypt the stored secrets: %w", err)
+	}
 
 	log.Info().Msg("Database initialized successfully")
 	return db, nil
@@ -95,6 +102,7 @@ func runMigrations(db *gorm.DB) error {
 		&models.Settings{},
 		&models.DeviceEvent{},
 		&models.DeviceEventState{},
+		&models.ThothOSCopy{},
 	}
 
 	for _, model := range models {

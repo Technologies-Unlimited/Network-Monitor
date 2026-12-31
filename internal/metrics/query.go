@@ -24,9 +24,9 @@ func NewLocalQuerier(reg *Registry) *LocalQuerier {
 }
 
 // PingLatency returns the most recent ping latency (ms) for a device. Returns
-// ErrNoSample if the device has never been polled.
+// ErrNoSample if the device has never been pinged.
 func (q *LocalQuerier) PingLatency(deviceID, ipAddress string) (float64, error) {
-	if !q.reg.HasStatusSample(deviceID) {
+	if !q.reg.HasPingSample(deviceID) {
 		return 0, ErrNoSample
 	}
 	return gaugeValue(q.reg.PingLatency.WithLabelValues(deviceID, ipAddress))
@@ -46,9 +46,9 @@ func (q *LocalQuerier) DeviceStatus(deviceID, ipAddress string) (float64, error)
 }
 
 // PacketLoss returns the most recent ICMP packet-loss percentage (0-100) for a
-// device. Returns ErrNoSample if the device has never been polled.
+// device. Returns ErrNoSample if the device has never been pinged.
 func (q *LocalQuerier) PacketLoss(deviceID, ipAddress string) (float64, error) {
-	if !q.reg.HasStatusSample(deviceID) {
+	if !q.reg.HasPingSample(deviceID) {
 		return 0, ErrNoSample
 	}
 	return gaugeValue(q.reg.PacketLoss.WithLabelValues(deviceID, ipAddress))
@@ -59,13 +59,13 @@ func (q *LocalQuerier) PacketLoss(deviceID, ipAddress string) (float64, error) {
 // (uptime) figure: uptime% = success / (success + failure) * 100 — a genuine
 // measured ratio, never a hardcoded constant.
 //
-// It returns ErrNoSample for a device that has never been polled (guarded by
-// HasStatusSample BEFORE touching the counter Vecs, so a never-polled device
+// It returns ErrNoSample for a device that has never been pinged (guarded by
+// HasPingSample BEFORE touching the counter Vecs, so a never-polled device
 // does not auto-create phantom 0 children). A polled-but-always-down device
 // legitimately returns success=0, failure=N (0% uptime) — that is real, not a
-// missing sample, because the poller records a status sample on every poll.
+// missing sample, because it was pinged.
 func (q *LocalQuerier) PingCounts(deviceID, ipAddress string) (success, failure float64, err error) {
-	if !q.reg.HasStatusSample(deviceID) {
+	if !q.reg.HasPingSample(deviceID) {
 		return 0, 0, ErrNoSample
 	}
 	success, err = counterValue(q.reg.PingSuccess.WithLabelValues(deviceID, ipAddress))

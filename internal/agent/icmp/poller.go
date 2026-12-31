@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Technologies-Unlimited/Network-Proxy/internal/agent/schedule"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/metrics"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
 	probing "github.com/prometheus-community/pro-bing"
@@ -14,9 +15,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// Default poll parameters. These are the fallbacks used until a ThothOS
-// polling template overrides them via SetInterval / SetPingParams — the
-// hardcoded values are now DEFAULTS, not the only truth.
+// Default poll parameters, for a device that has none of its own.
 const (
 	defaultICMPInterval = 60 * time.Second
 	defaultPingCount    = 4
@@ -24,9 +23,11 @@ const (
 	// defaultLossThreshold is the packet-loss percentage at or above which a
 	// device is considered DOWN. The default of 100 preserves the historical
 	// "any packet received = up" semantics (only total loss is down) while
-	// still RECORDING partial loss; a ThothOS ICMP monitoring template can
-	// lower it (e.g. 25) to make a degraded link alert.
+	// still RECORDING partial loss; the ThothOS ping template that lists a device
+	// can lower it (e.g. 25) to make a degraded link alert.
 	defaultLossThreshold = 100.0
+	// maxConcurrentPings bounds the pings in flight (avoid overwhelming the network).
+	maxConcurrentPings = 100
 )
 
 // Collector handles ICMP ping polling for devices
@@ -35,17 +36,6 @@ type Collector struct {
 	db      *gorm.DB
 	devices map[string]*models.Device
 	mu      sync.RWMutex
-	// interval, pingCount, pingTimeout and lossThreshold are read under mu so
-	// the config-apply step can retune the LIVE poller (the run loop re-reads
-	// them every cycle).
-	interval      time.Duration
-	pingCount     int
-	pingTimeout   time.Duration
-	lossThreshold float64
-	// lastPolled tracks the last time each device was polled so a per-device
-	// ICMPInterval (previously a dead field) throttles that device on top of
-	// the collector-wide base cadence. Guarded by mu.
-	lastPolled map[string]time.Time
 
 	// observer is told every ping result; nil in tests that need none. Set once,
 	// before Start.
@@ -79,14 +69,9 @@ func (c *Collector) SetObserver(o Observer) {
 // NewCollector creates a new ICMP collector
 func NewCollector(registry *metrics.Registry, db *gorm.DB) *Collector {
 	return &Collector{
-		metrics:       registry,
-		db:            db,
-		devices:       make(map[string]*models.Device),
-		interval:      defaultICMPInterval,
-		pingCount:     defaultPingCount,
-		pingTimeout:   defaultPingTimeout,
-		lossThreshold: defaultLossThreshold,
-		lastPolled:    make(map[string]time.Time),
+		metrics: registry,
+		db:      db,
+		devices: make(map[string]*models.Device),
 	}
 }
 
@@ -105,7 +90,6 @@ func (c *Collector) RemoveDevice(deviceID string) {
 	if device, exists := c.devices[deviceID]; exists {
 		log.Info().Str("device", device.Hostname).Msg("Removed device from ICMP monitoring")
 		delete(c.devices, deviceID)
-		delete(c.lastPolled, deviceID)
 		// Drain the device's Prometheus series so /metrics (and RSS) don't retain
 		// orphaned children for a device we no longer poll. Without this a removed
 		// or edited device leaks its status/latency/loss series forever.
@@ -116,68 +100,6 @@ func (c *Collector) RemoveDevice(deviceID string) {
 			c.observer.Forget(deviceID)
 		}
 	}
-}
-
-// SetInterval sets the polling interval. Guarded by mu because Start's run
-// loop re-reads the interval every cycle — this is what makes a ThothOS
-// polling-template frequency actually retune a LIVE collector (previously the
-// ticker was created once at Start and SetInterval had no effect on it).
-func (c *Collector) SetInterval(interval time.Duration) {
-	if interval <= 0 {
-		return
-	}
-	c.mu.Lock()
-	c.interval = interval
-	c.mu.Unlock()
-}
-
-// GetInterval returns the current polling interval.
-func (c *Collector) GetInterval() time.Duration {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.interval
-}
-
-// SetPingParams overrides the per-ping count and timeout (from a ThothOS
-// polling template). Zero/negative values leave the current value unchanged.
-func (c *Collector) SetPingParams(count int, timeout time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if count > 0 {
-		c.pingCount = count
-	}
-	if timeout > 0 {
-		c.pingTimeout = timeout
-	}
-}
-
-// pingParams returns the current per-ping count and timeout under the lock.
-func (c *Collector) pingParams() (int, time.Duration) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.pingCount, c.pingTimeout
-}
-
-// SetLossThreshold sets the packet-loss percentage at or above which a device is
-// marked DOWN (from a ThothOS ICMP monitoring template's icmpLossThreshold). A
-// non-positive value is ignored; values above 100 clamp to 100.
-func (c *Collector) SetLossThreshold(threshold float64) {
-	if threshold <= 0 {
-		return
-	}
-	if threshold > 100 {
-		threshold = 100
-	}
-	c.mu.Lock()
-	c.lossThreshold = threshold
-	c.mu.Unlock()
-}
-
-// LossThreshold returns the current packet-loss down-threshold percentage.
-func (c *Collector) LossThreshold() float64 {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return c.lossThreshold
 }
 
 // lossToStatus maps a packet-loss percentage to an up/down status given the
@@ -191,38 +113,12 @@ func lossToStatus(loss, threshold float64) string {
 	return "up"
 }
 
-// deviceIntervalLocked returns the effective poll interval for a device: its
-// per-device ICMPInterval (seconds) when set, else the collector-wide interval.
-// Caller must hold mu.
-func (c *Collector) deviceIntervalLocked(device *models.Device) time.Duration {
-	if device.ICMPInterval > 0 {
-		return time.Duration(device.ICMPInterval) * time.Second
-	}
-	return c.interval
-}
-
-// devicesDue returns the devices that are due for polling at time now and stamps
-// their lastPolled to now. A device is due when it has never been polled or when
-// at least its effective interval (per-device ICMPInterval, else the collector
-// interval) has elapsed since its last poll — with half the base-cadence as
-// slack so a device whose interval equals the base cadence isn't skipped every
-// other tick by scheduling jitter. This is what makes Device.ICMPInterval (a
-// dead field before) actually throttle a device relative to the collector base
-// cadence set by the config-apply step.
-func (c *Collector) devicesDue(now time.Time) []*models.Device {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	slack := c.interval / 2
-	due := make([]*models.Device, 0, len(c.devices))
-	for id, device := range c.devices {
-		eff := c.deviceIntervalLocked(device)
-		last, seen := c.lastPolled[id]
-		if !seen || now.Sub(last) >= eff-slack {
-			due = append(due, device)
-			c.lastPolled[id] = now
-		}
-	}
-	return due
+// monitored reports whether device is still the one registered under its ID. One
+// that was removed or edited while its ping ran is not, and its result is dropped.
+func (c *Collector) monitored(device *models.Device) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.devices[device.ID] == device
 }
 
 // isPrivilegeError reports whether err looks like a raw-socket privilege denial
@@ -270,33 +166,31 @@ func (c *Collector) rawSocketUnavailable() bool {
 	return c.HealthError() != nil
 }
 
-// Start begins polling devices.
+// Start polls the devices, each at its own interval, until ctx ends.
 //
 // Probes the local raw-socket privilege once at startup. If the platform
 // can't open the right socket type, the collector logs loudly and continues
 // (every ping will still fail; the operator at least knows why).
-//
-// The loop re-reads the interval each cycle (via a per-cycle timer rather than
-// a fixed ticker) so a SetInterval call from the config-apply step retunes the
-// cadence on the NEXT cycle instead of being silently ignored.
 func (c *Collector) Start(ctx context.Context) {
 	c.checkPrivilege()
 
-	log.Info().Dur("interval", c.GetInterval()).Msg("ICMP collector started")
+	log.Info().Msg("ICMP collector started")
+	schedule.Every(ctx, maxConcurrentPings, c.intervals, c.pollDevice)
+	log.Info().Msg("ICMP collector stopped")
+}
 
-	c.pollAllDevices(ctx)
-
-	for {
-		timer := time.NewTimer(c.GetInterval())
-		select {
-		case <-timer.C:
-			c.pollAllDevices(ctx)
-		case <-ctx.Done():
-			timer.Stop()
-			log.Info().Msg("ICMP collector stopped")
-			return
+// intervals is how often each device is pinged.
+func (c *Collector) intervals() map[*models.Device]time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	intervals := make(map[*models.Device]time.Duration, len(c.devices))
+	for _, device := range c.devices {
+		intervals[device] = defaultICMPInterval
+		if device.ICMPInterval > 0 {
+			intervals[device] = time.Duration(device.ICMPInterval) * time.Second
 		}
 	}
+	return intervals
 }
 
 // checkPrivilege verifies (once) that pro-bing can run a privileged pinger
@@ -343,30 +237,6 @@ func probePrivilege() error {
 	return probe.Run()
 }
 
-// pollAllDevices polls the devices that are due this cycle concurrently. Which
-// devices are "due" honors each device's per-device ICMPInterval on top of the
-// collector-wide base cadence (see devicesDue).
-func (c *Collector) pollAllDevices(ctx context.Context) {
-	devices := c.devicesDue(time.Now())
-
-	var wg sync.WaitGroup
-	// Use semaphore to limit concurrent pings (avoid overwhelming network)
-	sem := make(chan struct{}, 100)
-
-	for _, device := range devices {
-		wg.Add(1)
-		go func(d *models.Device) {
-			defer wg.Done()
-			sem <- struct{}{}        // Acquire
-			defer func() { <-sem }() // Release
-
-			c.pollDevice(ctx, d)
-		}(device)
-	}
-
-	wg.Wait()
-}
-
 // pollDevice performs a single ping to a device, records its packet loss, and
 // derives up/down from the loss threshold (not the old binary "any packet = up").
 func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
@@ -381,11 +251,7 @@ func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 	// Windows requires SetPrivileged(true) to avoid socket errors
 	// Despite the name, this works on Windows 10 without admin privileges
 	pinger.SetPrivileged(true)
-	// Count/timeout come from the collector's current config (a ThothOS
-	// polling template can override the 4-ping / 5s defaults).
-	count, timeout := c.pingParams()
-	pinger.Count = count
-	pinger.Timeout = timeout
+	pinger.Count, pinger.Timeout = pingParams(device, pinger.Interval)
 
 	startTime := time.Now()
 	// RunWithContext returns when the ping completes OR ctx is cancelled,
@@ -394,6 +260,9 @@ func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 	duration := time.Since(startTime)
 	if err != nil && ctx.Err() != nil {
 		// Cancelled mid-ping; don't spam metrics with a fake "down".
+		return
+	}
+	if !c.monitored(device) {
 		return
 	}
 
@@ -437,6 +306,21 @@ func (c *Collector) pollDevice(ctx context.Context, device *models.Device) {
 	c.recordLossAndStatus(device, loss)
 }
 
+// pingParams is how many packets one ping of a device sends, one each interval, and how
+// long all of it may take. A timeout of the device's own is for one answer: the last
+// packet gets it in full too, or it would count as lost.
+func pingParams(device *models.Device, interval time.Duration) (count int, timeout time.Duration) {
+	count = defaultPingCount
+	if device.PingCount > 0 {
+		count = device.PingCount
+	}
+	answer := defaultPingTimeout - (defaultPingCount-1)*interval
+	if device.PingTimeout > 0 {
+		answer = time.Duration(device.PingTimeout) * time.Second
+	}
+	return count, time.Duration(count-1)*interval + answer
+}
+
 // rttMillis converts a round-trip duration to fractional milliseconds. Unlike
 // time.Duration.Milliseconds() (which truncates to an integer and reports a real
 // 0.4ms LAN latency as 0), it preserves sub-millisecond precision, so the ping
@@ -468,7 +352,11 @@ func (c *Collector) recordLossAndStatus(device *models.Device, loss float64) {
 		loss = 100
 	}
 
-	status := lossToStatus(loss, c.LossThreshold())
+	threshold := defaultLossThreshold
+	if device.LossLimit > 0 {
+		threshold = min(device.LossLimit, 100)
+	}
+	status := lossToStatus(loss, threshold)
 
 	if c.metrics != nil {
 		c.metrics.RecordPacketLoss(device.ID, device.IPAddress, loss)

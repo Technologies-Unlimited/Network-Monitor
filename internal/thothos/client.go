@@ -44,10 +44,11 @@ type Client struct {
 	httpClient *http.Client
 
 	// Cached data from API key validation
-	companyID  string
-	apiKeyID   string
-	proxyID    string
+	companyID   string
+	apiKeyID    string
+	proxyID     string
 	permissions []string
+	expiresAt   *time.Time // nil for a key that never runs out
 }
 
 // NewClient creates a new ThothOS client
@@ -56,9 +57,22 @@ func NewClient(baseURL, apiKey string) *Client {
 		baseURL: baseURL,
 		apiKey:  apiKey,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: keepTLS,
 		},
 	}
+}
+
+// keepTLS follows a redirect as net/http does, but never from HTTPS to plain HTTP: the
+// key, and the device logins it opens, would then cross the network in the open.
+func keepTLS(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return errors.New("refused a redirect from HTTPS to plain HTTP")
+	}
+	return nil
 }
 
 // doWithRetry executes the request with bounded exponential backoff. Retries
@@ -131,6 +145,7 @@ func (c *Client) ValidateAPIKey() (*ApiKeyValidationResponse, error) {
 	}
 
 	if !result.Valid {
+		result.Refused = resp.StatusCode == http.StatusUnauthorized
 		return &result, fmt.Errorf("API key validation failed: %s", result.Error)
 	}
 
@@ -139,6 +154,10 @@ func (c *Client) ValidateAPIKey() (*ApiKeyValidationResponse, error) {
 	c.apiKeyID = result.ApiKeyID
 	c.proxyID = result.ProxyID
 	c.permissions = result.Permissions
+	c.expiresAt = nil
+	if at, err := time.Parse(time.RFC3339, result.ExpiresAt); err == nil {
+		c.expiresAt = &at
+	}
 
 	log.Info().
 		Str("companyId", c.companyID).
@@ -157,6 +176,11 @@ func (c *Client) GetCompanyID() string {
 // GetApiKeyID returns the cached API key ID
 func (c *Client) GetApiKeyID() string {
 	return c.apiKeyID
+}
+
+// KeyExpiresAt returns when the validated API key runs out, nil for one that never does.
+func (c *Client) KeyExpiresAt() *time.Time {
+	return c.expiresAt
 }
 
 // GetProxyID returns the cached proxy ID (if set in API key)
@@ -182,10 +206,48 @@ func (c *Client) doGraphQLOnce(path string, query string, variables map[string]i
 	return c.doGraphQLRequest(path, query, variables, false)
 }
 
+// ErrKeyRefused means ThothOS answered that this API key is not one it accepts.
+var ErrKeyRefused = errors.New("ThothOS refused the API key")
+
 // doGraphQLRequest is the shared GraphQL executor. When retry is true it routes
 // through doWithRetry (bounded exponential backoff on transient 5xx/network
 // errors); when false it does exactly one request.
 func (c *Client) doGraphQLRequest(path string, query string, variables map[string]interface{}, retry bool) (*GraphQLResponse, error) {
+	var result GraphQLResponse
+	refusal, err := c.post(path, query, variables, retry, &result)
+	if err != nil {
+		return nil, err
+	}
+	return &result, refusal.asError()
+}
+
+// graphQLRefusal is the part of an answer that says the operation did not run or failed.
+type graphQLRefusal struct {
+	Errors []GraphQLError `json:"errors,omitempty"`
+	// Error is a refusal from before the operation ran, like one ThothOS does not know.
+	Error  string `json:"error,omitempty"`
+	status int
+}
+
+func (r graphQLRefusal) asError() error {
+	var err error
+	switch {
+	case len(r.Errors) > 0:
+		err = fmt.Errorf("GraphQL error: %s", r.Errors[0].Message)
+	case r.Error != "":
+		err = fmt.Errorf("ThothOS error: %s", r.Error)
+	default:
+		return nil
+	}
+	if r.status == http.StatusUnauthorized {
+		return fmt.Errorf("%w: %w", ErrKeyRefused, err)
+	}
+	return err
+}
+
+// post sends one GraphQL request and reads the answer into out.
+func (c *Client) post(path string, query string, variables map[string]interface{}, retry bool, out any) (graphQLRefusal, error) {
+	var refusal graphQLRefusal
 	url := fmt.Sprintf("%s/api/graphql/%s", c.baseURL, path)
 
 	reqBody := GraphQLRequest{
@@ -195,12 +257,12 @@ func (c *Client) doGraphQLRequest(path string, query string, variables map[strin
 
 	jsonBody, err := json.Marshal(reqBody)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
+		return refusal, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	req, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return refusal, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", c.apiKey))
@@ -214,28 +276,23 @@ func (c *Client) doGraphQLRequest(path string, query string, variables map[strin
 		resp, err = c.httpClient.Do(req)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to execute request: %w", err)
+		return refusal, fmt.Errorf("failed to execute request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response: %w", err)
+		return refusal, fmt.Errorf("failed to read response: %w", err)
 	}
 
-	var result GraphQLResponse
-	if err := json.Unmarshal(body, &result); err != nil {
-		return nil, fmt.Errorf("failed to parse response: %w", err)
+	if err := json.Unmarshal(body, &refusal); err != nil {
+		return refusal, fmt.Errorf("failed to parse response: %w", err)
 	}
-
-	if len(result.Errors) > 0 {
-		return &result, fmt.Errorf("GraphQL error: %s", result.Errors[0].Message)
+	refusal.status = resp.StatusCode
+	if err := json.Unmarshal(body, out); err != nil {
+		return refusal, fmt.Errorf("failed to parse response: %w", err)
 	}
-	if result.Error != "" {
-		return &result, fmt.Errorf("ThothOS error: %s", result.Error)
-	}
-
-	return &result, nil
+	return refusal, nil
 }
 
 // RegisterProxy registers or updates this proxy with ThothOS
@@ -332,17 +389,19 @@ func (c *Client) SendHeartbeat(status HeartbeatStatus) (*ProxyConfig, error) {
 			lastHeartbeat
 			agentCount
 			deviceCount
+			currentConfigVersion
 		}
 	}`
 
 	variables := map[string]interface{}{
 		"proxyId": c.proxyID,
 		"status": map[string]interface{}{
-			"ipAddress":   status.IPAddress,
-			"port":        status.Port,
-			"version":     status.Version,
-			"agentCount":  status.AgentCount,
-			"deviceCount": status.DeviceCount,
+			"ipAddress":     status.IPAddress,
+			"port":          status.Port,
+			"version":       status.Version,
+			"agentCount":    status.AgentCount,
+			"deviceCount":   status.DeviceCount,
+			"configVersion": status.ConfigVersion,
 		},
 	}
 
@@ -477,169 +536,6 @@ func (c *Client) ReportDeviceEvents(proxyName string, events []DeviceEvent) (*De
 	return result, nil
 }
 
-// GetICMPMonitors fetches the ping targets (paged until a short page).
-func (c *Client) GetICMPMonitors() ([]ICMPMonitor, error) {
-	query := `query getICMPMonitorsForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getICMPMonitorsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			targetIp
-			networkInventoryId
-			enabled
-			proxyId
-		}
-	}`
-
-	return fetchIPAMPages[ICMPMonitor](c, "network-administration/icmp", query, "getICMPMonitorsForCompany", "ICMP monitor")
-}
-
-// GetICMPMonitoringTemplates fetches ICMP monitoring templates (threshold configs)
-func (c *Client) GetICMPMonitoringTemplates() ([]ICMPMonitoringTemplate, error) {
-	query := `query getICMPMonitoringTemplatesForCompany($companyId: String!) {
-		getICMPMonitoringTemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			templateName
-			templateDescription
-			icmpLossThreshold
-			icmpLatencyThreshold
-			manufacturerId
-			modelNameId
-			productId
-			stockIds
-			networkInventoryIds
-			linkedPollingTemplateId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/icmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getICMPMonitoringTemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]ICMPMonitoringTemplate, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template ICMPMonitoringTemplate
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse ICMP monitoring template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched ICMP monitoring templates")
-	return templates, nil
-}
-
-// GetICMPPollingTemplates fetches ICMP polling templates (frequency configs)
-func (c *Client) GetICMPPollingTemplates() ([]ICMPPollingTemplate, error) {
-	query := `query getICMPPollingTemplatesForCompany($companyId: String!) {
-		getICMPPollingTemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			icmpTemplateId
-			name
-			description
-			frequency
-			timeout
-			retries
-			pollingFrequency {
-				days
-				hours
-				minutes
-				seconds
-			}
-			downtimeTrigger {
-				days
-				hours
-				minutes
-				seconds
-			}
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/icmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getICMPPollingTemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]ICMPPollingTemplate, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template ICMPPollingTemplate
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse ICMP polling template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched ICMP polling templates")
-	return templates, nil
-}
-
-// GetOIDs fetches OID definitions
-func (c *Client) GetOIDs() ([]OID, error) {
-	query := `query getOIDsForCompany($companyId: String!) {
-		getOIDsForCompany(companyId: $companyId) {
-			_id
-			companyId
-			oidName
-			oid
-			description
-			manufacturerId
-			modelId
-			productId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getOIDsForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	oids := make([]OID, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var oid OID
-		if err := json.Unmarshal(jsonData, &oid); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse OID")
-			continue
-		}
-		oids = append(oids, oid)
-	}
-
-	log.Info().Int("count", len(oids)).Msg("Fetched OIDs")
-	return oids, nil
-}
-
 // OIDInput represents the input for creating/updating an OID in ThothOS
 type OIDInput struct {
 	OIDName        string `json:"oidName"`
@@ -758,559 +654,4 @@ func (c *Client) DeleteOID(id string) (bool, error) {
 
 	log.Info().Str("id", id).Bool("deleted", deleted).Msg("Deleted OID from ThothOS")
 	return deleted, nil
-}
-
-// GetSNMPv2Communities fetches SNMPv2 community settings
-func (c *Client) GetSNMPv2Communities() ([]SNMPv2Community, error) {
-	query := `query getSNMPv2sForCompany($companyId: String!) {
-		getSNMPv2sForCompany(companyId: $companyId) {
-			_id
-			companyId
-			communityName
-			readCommunity
-			writeCommunity
-			description
-			manufacturerId
-			modelId
-			productId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv2sForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	communities := make([]SNMPv2Community, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var community SNMPv2Community
-		if err := json.Unmarshal(jsonData, &community); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv2 community")
-			continue
-		}
-		communities = append(communities, community)
-	}
-
-	log.Info().Int("count", len(communities)).Msg("Fetched SNMPv2 communities")
-	return communities, nil
-}
-
-// GetSNMPv3Communities fetches SNMPv3 community/security settings
-func (c *Client) GetSNMPv3Communities() ([]SNMPv3Community, error) {
-	query := `query getSNMPv3sForCompany($companyId: String!) {
-		getSNMPv3sForCompany(companyId: $companyId) {
-			_id
-			companyId
-			communityName
-			userName
-			authMethod
-			authPassword
-			encryptionMethod
-			encryptionPassword
-			description
-			manufacturerId
-			modelId
-			productId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv3sForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	communities := make([]SNMPv3Community, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var community SNMPv3Community
-		if err := json.Unmarshal(jsonData, &community); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv3 community")
-			continue
-		}
-		communities = append(communities, community)
-	}
-
-	log.Info().Int("count", len(communities)).Msg("Fetched SNMPv3 communities")
-	return communities, nil
-}
-
-// GetSNMPv2Templates fetches SNMPv2 monitoring templates
-func (c *Client) GetSNMPv2Templates() ([]SNMPv2Template, error) {
-	query := `query getSNMPv2TemplatesForCompany($companyId: String!) {
-		getSNMPv2TemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			templateName
-			description
-			snmpv2SettingId
-			oidIds
-			manufacturerId
-			modelNameId
-			productId
-			stockIds
-			networkInventoryIds
-			linkedPollingTemplateId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv2TemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]SNMPv2Template, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template SNMPv2Template
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv2 template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched SNMPv2 templates")
-	return templates, nil
-}
-
-// GetSNMPv3Templates fetches SNMPv3 monitoring templates
-func (c *Client) GetSNMPv3Templates() ([]SNMPv3Template, error) {
-	query := `query getSNMPv3TemplatesForCompany($companyId: String!) {
-		getSNMPv3TemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			templateName
-			description
-			snmpv3SettingId
-			oidIds
-			manufacturerId
-			modelNameId
-			productId
-			stockIds
-			networkInventoryIds
-			linkedPollingTemplateId
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv3TemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]SNMPv3Template, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template SNMPv3Template
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv3 template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched SNMPv3 templates")
-	return templates, nil
-}
-
-// GetSNMPv2PollingTemplates fetches SNMPv2 polling templates
-func (c *Client) GetSNMPv2PollingTemplates() ([]SNMPv2PollingTemplate, error) {
-	query := `query getSNMPv2PollingTemplatesForCompany($companyId: String!) {
-		getSNMPv2PollingTemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			snmpv2TemplateId
-			name
-			description
-			frequency
-			timeout
-			retries
-			pollingFrequency {
-				days
-				hours
-				minutes
-				seconds
-			}
-			downtimeTrigger {
-				days
-				hours
-				minutes
-				seconds
-			}
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv2PollingTemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]SNMPv2PollingTemplate, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template SNMPv2PollingTemplate
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv2 polling template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched SNMPv2 polling templates")
-	return templates, nil
-}
-
-// GetSNMPv3PollingTemplates fetches SNMPv3 polling templates
-func (c *Client) GetSNMPv3PollingTemplates() ([]SNMPv3PollingTemplate, error) {
-	query := `query getSNMPv3PollingTemplatesForCompany($companyId: String!) {
-		getSNMPv3PollingTemplatesForCompany(companyId: $companyId) {
-			_id
-			companyId
-			snmpv3TemplateId
-			name
-			description
-			frequency
-			timeout
-			retries
-			pollingFrequency {
-				days
-				hours
-				minutes
-				seconds
-			}
-			downtimeTrigger {
-				days
-				hours
-				minutes
-				seconds
-			}
-		}
-	}`
-
-	variables := map[string]interface{}{
-		"companyId": c.companyID,
-	}
-
-	resp, err := c.doGraphQL("network-administration/snmp", query, variables)
-	if err != nil {
-		return nil, err
-	}
-
-	data, ok := resp.Data["getSNMPv3PollingTemplatesForCompany"].([]interface{})
-	if !ok {
-		return nil, fmt.Errorf("unexpected response format")
-	}
-
-	templates := make([]SNMPv3PollingTemplate, 0, len(data))
-	for _, item := range data {
-		jsonData, _ := json.Marshal(item)
-		var template SNMPv3PollingTemplate
-		if err := json.Unmarshal(jsonData, &template); err != nil {
-			log.Warn().Err(err).Msg("Failed to parse SNMPv3 polling template")
-			continue
-		}
-		templates = append(templates, template)
-	}
-
-	log.Info().Int("count", len(templates)).Msg("Fetched SNMPv3 polling templates")
-	return templates, nil
-}
-
-// ================================
-// IPAM Methods
-// ================================
-
-// ipamPageSize is the offset-pagination page size the IPAM getAll walkers
-// request per page. ThothOS clamps a requested limit to [1, KERNEL_MAX_CAP=1000]
-// server-side, so 1000 is the largest useful page (fewest round-trips). It is a
-// package var only so tests can shrink it to exercise the multi-page walk without
-// seeding 1000+ rows; production leaves it at 1000.
-var ipamPageSize = 1000
-
-// maxIPAMPages bounds the page walk so a misbehaving server that returns a full
-// page forever (e.g. ignoring skip) can never hang the proxy in an unbounded
-// loop. At the default page size this ceiling is 10,000,000 rows — far above any
-// realistic IPAM inventory, so it never truncates real data; it only breaks a
-// pathological non-terminating response.
-const maxIPAMPages = 10000
-
-// fetchIPAMPages walks the offset-paginated getAll op named responseKey until a
-// short page (a page with fewer than ipamPageSize raw rows) signals end-of-data,
-// per the shipped IPAM pagination contract:
-//
-//   - each request sends {companyId, limit: ipamPageSize, skip}
-//   - the flat array under responseKey is the page (offset pagination does NOT
-//     wrap in a connection envelope)
-//   - stop when a page returns fewer than ipamPageSize rows
-//
-// A query error on ANY page fails the whole walk (returns the error) rather than
-// silently returning a partial result — a truncated IPAM inventory is worse than
-// a surfaced failure (an operator would allocate already-used addresses). The
-// short-page test uses the RAW page length (len(data)), not the parsed count, so
-// an unparseable row can't be mistaken for end-of-data.
-func fetchIPAMPages[T any](c *Client, path, query, responseKey, label string) ([]T, error) {
-	all := make([]T, 0)
-	skip := 0
-
-	for page := 0; page < maxIPAMPages; page++ {
-		variables := map[string]interface{}{
-			"companyId": c.companyID,
-			"limit":     ipamPageSize,
-			"skip":      skip,
-		}
-
-		resp, err := c.doGraphQL(path, query, variables)
-		if err != nil {
-			return nil, err
-		}
-
-		data, ok := resp.Data[responseKey].([]interface{})
-		if !ok {
-			return nil, fmt.Errorf("unexpected response format for %s", responseKey)
-		}
-
-		for _, item := range data {
-			jsonData, _ := json.Marshal(item)
-			var elem T
-			if err := json.Unmarshal(jsonData, &elem); err != nil {
-				log.Warn().Err(err).Msgf("Failed to parse %s", label)
-				continue
-			}
-			all = append(all, elem)
-		}
-
-		// End of data: a page shorter than the requested size means there are no
-		// more rows. Uses the raw page length so a skipped-unparseable row does
-		// not prematurely terminate the walk.
-		if len(data) < ipamPageSize {
-			break
-		}
-		skip += ipamPageSize
-	}
-
-	log.Info().Int("count", len(all)).Msgf("Fetched %s", label)
-	return all, nil
-}
-
-// GetSupernets fetches all supernets for the company (paged until a short page).
-func (c *Client) GetSupernets() ([]Supernet, error) {
-	query := `query getSupernetsForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getSupernetsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			companyId
-			name
-			description
-			supernet {
-				address
-				mask
-			}
-			createdAt
-			updatedAt
-		}
-	}`
-
-	return fetchIPAMPages[Supernet](c, "network-administration/ipam/supernet", query, "getSupernetsForCompany", "supernet")
-}
-
-// GetSubnets fetches all subnets for the company (paged until a short page).
-func (c *Client) GetSubnets() ([]Subnet, error) {
-	query := `query getSubnetsForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getSubnetsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			companyId
-			supernetId
-			name
-			description
-			subnet {
-				address
-				mask
-			}
-			gateway
-			createdAt
-			updatedAt
-		}
-	}`
-
-	return fetchIPAMPages[Subnet](c, "network-administration/ipam/subnet", query, "getSubnetsForCompany", "subnet")
-}
-
-// GetPools fetches all pools for the company (paged until a short page).
-func (c *Client) GetPools() ([]Pool, error) {
-	query := `query getPoolsForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getPoolsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			companyId
-			supernetId
-			subnetId
-			name
-			description
-			startIp
-			endIp
-			createdAt
-			updatedAt
-		}
-	}`
-
-	return fetchIPAMPages[Pool](c, "network-administration/ipam/pool", query, "getPoolsForCompany", "pool")
-}
-
-// GetIPAddresses fetches all IP addresses for the company (paged until a short
-// page). This is the realistic multi-page case: one fully-enumerated /22 is 1024
-// hosts, past the 1000-row default cap, so without paging the address inventory
-// and the used/available counters silently truncated.
-func (c *Client) GetIPAddresses() ([]IPAddress, error) {
-	query := `query getIPAddressesForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getIPAddressesForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			companyId
-			supernetId
-			subnetId
-			poolId
-			address
-			description
-			isUsed
-			createdAt
-			updatedAt
-		}
-	}`
-
-	return fetchIPAMPages[IPAddress](c, "network-administration/ipam/ip-address", query, "getIPAddressesForCompany", "IP address")
-}
-
-// GetVLANs fetches all VLANs for the company (paged until a short page).
-func (c *Client) GetVLANs() ([]VLAN, error) {
-	query := `query getVLANsForCompany($companyId: String!, $limit: Int, $skip: Int) {
-		getVLANsForCompany(companyId: $companyId, limit: $limit, skip: $skip) {
-			_id
-			companyId
-			supernetId
-			subnetId
-			name
-			description
-			vlanNumber
-			createdAt
-			updatedAt
-		}
-	}`
-
-	return fetchIPAMPages[VLAN](c, "network-administration/ipam/vlan", query, "getVLANsForCompany", "VLAN")
-}
-
-// GetIPAMConfig fetches the complete IPAM configuration.
-//
-// Partial failure is SURFACED, not masked: if any of the five collection queries
-// fails, this returns a non-nil error that NAMES the failed collection(s) (joined
-// when several fail), alongside whatever partial config it did fetch. Previously
-// it swallowed every failure and always returned (config, nil), so a failed
-// ip-address query looked identical to "no IP addresses exist" — the IPAM page
-// then rendered a torn tree with zero addresses and no warning, and an operator
-// doing address planning could allocate already-used addresses. Callers gate on
-// the returned error (the handler returns 500; the config-apply step records a
-// warning) instead of trusting a silently-incomplete snapshot.
-func (c *Client) GetIPAMConfig() (*IPAMConfig, error) {
-	config := &IPAMConfig{}
-	var fetchErrs []error
-
-	// Fetch supernets
-	if supernets, err := c.GetSupernets(); err != nil {
-		log.Warn().Err(err).Msg("Failed to fetch supernets")
-		fetchErrs = append(fetchErrs, fmt.Errorf("supernets: %w", err))
-	} else {
-		config.Supernets = supernets
-	}
-
-	// Fetch subnets
-	if subnets, err := c.GetSubnets(); err != nil {
-		log.Warn().Err(err).Msg("Failed to fetch subnets")
-		fetchErrs = append(fetchErrs, fmt.Errorf("subnets: %w", err))
-	} else {
-		config.Subnets = subnets
-	}
-
-	// Fetch pools
-	if pools, err := c.GetPools(); err != nil {
-		log.Warn().Err(err).Msg("Failed to fetch pools")
-		fetchErrs = append(fetchErrs, fmt.Errorf("pools: %w", err))
-	} else {
-		config.Pools = pools
-	}
-
-	// Fetch IP addresses
-	if ipAddresses, err := c.GetIPAddresses(); err != nil {
-		log.Warn().Err(err).Msg("Failed to fetch IP addresses")
-		fetchErrs = append(fetchErrs, fmt.Errorf("ipAddresses: %w", err))
-	} else {
-		config.IPAddresses = ipAddresses
-	}
-
-	// Fetch VLANs
-	if vlans, err := c.GetVLANs(); err != nil {
-		log.Warn().Err(err).Msg("Failed to fetch VLANs")
-		fetchErrs = append(fetchErrs, fmt.Errorf("vlans: %w", err))
-	} else {
-		config.VLANs = vlans
-	}
-
-	log.Info().
-		Int("supernets", len(config.Supernets)).
-		Int("subnets", len(config.Subnets)).
-		Int("pools", len(config.Pools)).
-		Int("ipAddresses", len(config.IPAddresses)).
-		Int("vlans", len(config.VLANs)).
-		Int("failedCollections", len(fetchErrs)).
-		Msg("Fetched IPAM configuration")
-
-	if len(fetchErrs) > 0 {
-		// errors.Join names every failed collection so the caller (and the
-		// operator) can see exactly which data is missing rather than trusting a
-		// silently-torn snapshot.
-		return config, fmt.Errorf("IPAM config incomplete: %w", errors.Join(fetchErrs...))
-	}
-
-	return config, nil
 }

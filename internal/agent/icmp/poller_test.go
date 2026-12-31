@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/glebarez/sqlite"
 	"github.com/Technologies-Unlimited/Network-Proxy/internal/models"
+	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
 )
 
@@ -33,50 +33,41 @@ func reloadDevice(t *testing.T, db *gorm.DB, id string) models.Device {
 	return d
 }
 
-// TestSetIntervalRetunesLiveCollector proves SetInterval actually mutates the
-// value the run loop reads each cycle. Before the dynamic-interval refactor the
-// ticker was fixed at Start and SetInterval was inert — a ThothOS polling
-// template could never retune a running poller.
-func TestSetIntervalRetunesLiveCollector(t *testing.T) {
+// Each device is pinged at its own interval; one without has the collector's default.
+func TestIntervalPerDevice(t *testing.T) {
 	c := NewCollector(nil, nil)
-
-	if got := c.GetInterval(); got != defaultICMPInterval {
-		t.Fatalf("default interval = %s, want %s", got, defaultICMPInterval)
+	plain := &models.Device{ID: "plain", IPAddress: "10.0.0.1"}
+	slow := &models.Device{ID: "slow", IPAddress: "10.0.0.2", ICMPInterval: 300}
+	c.AddDevice(plain)
+	c.AddDevice(slow)
+	if got := c.intervals(); len(got) != 2 || got[plain] != defaultICMPInterval || got[slow] != 5*time.Minute {
+		t.Fatalf("intervals = %v", got)
 	}
-
-	cases := []time.Duration{10 * time.Second, 90 * time.Second, 250 * time.Millisecond}
-	for _, want := range cases {
-		c.SetInterval(want)
-		if got := c.GetInterval(); got != want {
-			t.Errorf("after SetInterval(%s) GetInterval()=%s", want, got)
-		}
-	}
-
-	// Zero/negative is a no-op guard (never busy-loops the poller).
-	c.SetInterval(30 * time.Second)
-	c.SetInterval(0)
-	c.SetInterval(-5 * time.Second)
-	if got := c.GetInterval(); got != 30*time.Second {
-		t.Errorf("non-positive SetInterval changed interval to %s", got)
+	// An edit takes the place of what was there.
+	c.AddDevice(&models.Device{ID: "slow", IPAddress: "10.0.0.2", ICMPInterval: 30})
+	if got := c.intervals(); len(got) != 2 || got[slow] != 0 {
+		t.Fatalf("intervals after an edit = %v", got)
 	}
 }
 
-func TestSetPingParams(t *testing.T) {
-	c := NewCollector(nil, nil)
-	gotCount, gotTimeout := c.pingParams()
-	if gotCount != defaultPingCount || gotTimeout != defaultPingTimeout {
-		t.Fatalf("defaults = (%d,%s), want (%d,%s)", gotCount, gotTimeout, defaultPingCount, defaultPingTimeout)
+// A device's own timeout is for one answer: the last packet waits for it in full, so an
+// answer that is in time never counts as lost.
+func TestPingParams(t *testing.T) {
+	cases := []struct {
+		device  models.Device
+		count   int
+		timeout time.Duration
+	}{
+		{models.Device{}, defaultPingCount, defaultPingTimeout},
+		{models.Device{PingTimeout: 3}, 4, 6 * time.Second},
+		{models.Device{PingCount: 1, PingTimeout: 2}, 1, 2 * time.Second},
+		{models.Device{PingCount: 2}, 2, 3 * time.Second},
 	}
-
-	c.SetPingParams(2, 3*time.Second)
-	if gotCount, gotTimeout = c.pingParams(); gotCount != 2 || gotTimeout != 3*time.Second {
-		t.Fatalf("after SetPingParams = (%d,%s), want (2,3s)", gotCount, gotTimeout)
-	}
-
-	// Zero args leave each value unchanged.
-	c.SetPingParams(0, 0)
-	if gotCount, gotTimeout = c.pingParams(); gotCount != 2 || gotTimeout != 3*time.Second {
-		t.Fatalf("zero SetPingParams changed values to (%d,%s)", gotCount, gotTimeout)
+	for _, tc := range cases {
+		if count, timeout := pingParams(&tc.device, time.Second); count != tc.count || timeout != tc.timeout {
+			t.Errorf("pingParams(%d, %d) = (%d, %s), want (%d, %s)",
+				tc.device.PingCount, tc.device.PingTimeout, count, timeout, tc.count, tc.timeout)
+		}
 	}
 }
 
@@ -117,7 +108,7 @@ func TestLossToStatus(t *testing.T) {
 		want            string
 	}{
 		{0, 100, "up"},
-		{75, 100, "up"},   // partial loss under a 100 threshold is up-but-degraded
+		{75, 100, "up"},    // partial loss under a 100 threshold is up-but-degraded
 		{100, 100, "down"}, // total loss is always down
 		{25, 25, "down"},   // at threshold = down
 		{24, 25, "up"},
@@ -131,64 +122,23 @@ func TestLossToStatus(t *testing.T) {
 	}
 }
 
-func TestSetLossThreshold(t *testing.T) {
-	c := NewCollector(nil, nil)
-	if got := c.LossThreshold(); got != defaultLossThreshold {
-		t.Fatalf("default loss threshold=%v want %v", got, defaultLossThreshold)
-	}
-	c.SetLossThreshold(25)
-	if got := c.LossThreshold(); got != 25 {
-		t.Errorf("after SetLossThreshold(25)=%v", got)
-	}
-	// Non-positive is ignored; >100 clamps to 100.
-	c.SetLossThreshold(0)
-	c.SetLossThreshold(-5)
-	if got := c.LossThreshold(); got != 25 {
-		t.Errorf("non-positive SetLossThreshold changed threshold to %v", got)
-	}
-	c.SetLossThreshold(150)
-	if got := c.LossThreshold(); got != 100 {
-		t.Errorf("SetLossThreshold(150) clamped to %v want 100", got)
-	}
-}
-
-// TestDevicesDuePerDeviceInterval proves Device.ICMPInterval (a dead field
-// before) actually throttles a device relative to the collector base cadence: a
-// device with a longer per-device interval is skipped on cycles a base-cadence
-// device is polled.
-func TestDevicesDuePerDeviceInterval(t *testing.T) {
-	c := NewCollector(nil, nil) // base interval 60s
-	c.AddDevice(&models.Device{ID: "base", IPAddress: "10.0.0.1", ICMPInterval: 0})   // uses base cadence
-	c.AddDevice(&models.Device{ID: "slow", IPAddress: "10.0.0.2", ICMPInterval: 300}) // 5-min cadence
-
-	dueIDs := func(now time.Time) map[string]bool {
-		ids := map[string]bool{}
-		for _, d := range c.devicesDue(now) {
-			ids[d.ID] = true
+// Two devices that lose the same share of their packets: one is down by its own limit.
+func TestLossLimitPerDevice(t *testing.T) {
+	db := newPollerTestDB(t)
+	c := NewCollector(nil, db)
+	for _, tc := range []struct {
+		id    string
+		limit float64
+		want  string
+	}{{"no-limit", 0, "up"}, {"strict", 25, "down"}, {"lax", 80, "up"}, {"out-of-range", 150, "up"}} {
+		device := &models.Device{ID: tc.id, CompanyID: "c1", Hostname: tc.id, IPAddress: "10.0.0.1", LossLimit: tc.limit}
+		if err := db.Create(device).Error; err != nil {
+			t.Fatal(err)
 		}
-		return ids
-	}
-
-	t0 := time.Now()
-
-	// First cycle: never-polled → everything due.
-	if ids := dueIDs(t0); !ids["base"] || !ids["slow"] {
-		t.Fatalf("first cycle due=%v, want both base and slow", ids)
-	}
-
-	// +60s (one base cycle): base is due again, slow is NOT.
-	ids := dueIDs(t0.Add(60 * time.Second))
-	if !ids["base"] {
-		t.Errorf("base not due after 60s (base cadence)")
-	}
-	if ids["slow"] {
-		t.Errorf("slow due after only 60s (300s cadence)")
-	}
-
-	// +300s from t0: slow is finally due.
-	ids = dueIDs(t0.Add(300 * time.Second))
-	if !ids["slow"] {
-		t.Errorf("slow not due after 300s (its cadence)")
+		c.recordLossAndStatus(device, 50)
+		if got := reloadDevice(t, db, tc.id).Status; got != tc.want {
+			t.Errorf("%s: status %q at 50%% loss, want %q", tc.id, got, tc.want)
+		}
 	}
 }
 
@@ -284,10 +234,9 @@ func TestCheckPrivilegeRecordsHealthError(t *testing.T) {
 func TestRecordLossAndStatusPersists(t *testing.T) {
 	db := newPollerTestDB(t)
 	c := NewCollector(nil, db) // nil metrics is fine — recordLossAndStatus guards it
-	c.SetLossThreshold(25)
 
 	// Degraded-but-up: 10% loss under a 25 threshold stays up, loss recorded.
-	up := &models.Device{ID: "d-up", Hostname: "h-up", IPAddress: "10.0.0.1"}
+	up := &models.Device{ID: "d-up", Hostname: "h-up", IPAddress: "10.0.0.1", LossLimit: 25}
 	if err := db.Create(up).Error; err != nil {
 		t.Fatalf("create device: %v", err)
 	}
@@ -304,7 +253,7 @@ func TestRecordLossAndStatusPersists(t *testing.T) {
 	}
 
 	// Over threshold: 50% loss under a 25 threshold is down.
-	down := &models.Device{ID: "d-down", Hostname: "h-down", IPAddress: "10.0.0.2"}
+	down := &models.Device{ID: "d-down", Hostname: "h-down", IPAddress: "10.0.0.2", LossLimit: 25}
 	if err := db.Create(down).Error; err != nil {
 		t.Fatalf("create device: %v", err)
 	}

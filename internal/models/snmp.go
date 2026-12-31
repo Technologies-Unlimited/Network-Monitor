@@ -1,6 +1,7 @@
 package models
 
 import (
+	"encoding/json"
 	"time"
 
 	"github.com/google/uuid"
@@ -38,11 +39,44 @@ func (s *SNMPTemplate) BeforeCreate(tx *gorm.DB) error {
 	return nil
 }
 
-// BeforeSave encrypts the SNMP credentials at rest. Community strings,
-// SNMPv3 auth/priv passwords are sensitive; storing plaintext lets anyone
-// with read on network-monitor.db pivot to the monitored devices.
+// SNMPLogin is what opens a device over SNMP: a community string, or a user name
+// with its passwords.
+type SNMPLogin struct {
+	Community, Username, AuthPassword, PrivPassword string
+}
+
+// Login returns the template's login.
+func (s *SNMPTemplate) Login() SNMPLogin {
+	return SNMPLogin{s.Community, s.Username, s.AuthPassword, s.PrivPassword}
+}
+
+// SetLogin replaces the template's login.
+func (s *SNMPTemplate) SetLogin(l SNMPLogin) {
+	s.Community, s.Username, s.AuthPassword, s.PrivPassword = l.Community, l.Username, l.AuthPassword, l.PrivPassword
+}
+
+// MarshalJSON leaves the login out of every answer and export, and says instead that
+// one is saved. A form that sends the template back without one keeps it.
+func (s SNMPTemplate) MarshalJSON() ([]byte, error) {
+	type plain SNMPTemplate
+	saved := s.Login() != SNMPLogin{}
+	s.SetLogin(SNMPLogin{})
+	return json.Marshal(struct {
+		plain
+		LoginSaved bool
+	}{plain(s), saved})
+}
+
+// secrets lists the columns that are sealed at rest.
+func (s *SNMPTemplate) secrets() []*string {
+	return []*string{&s.Community, &s.Username, &s.AuthPassword, &s.PrivPassword}
+}
+
+// BeforeSave encrypts the SNMP credentials at rest. Community strings, SNMPv3 user
+// names and passwords are sensitive; storing plaintext lets anyone with read on
+// network-monitor.db pivot to the monitored devices.
 func (s *SNMPTemplate) BeforeSave(tx *gorm.DB) error {
-	for _, ptr := range []*string{&s.Community, &s.AuthPassword, &s.PrivPassword} {
+	for _, ptr := range s.secrets() {
 		enc, err := EncryptField(*ptr)
 		if err != nil {
 			return err
@@ -54,7 +88,7 @@ func (s *SNMPTemplate) BeforeSave(tx *gorm.DB) error {
 
 // AfterFind decrypts the SNMP credentials after loading.
 func (s *SNMPTemplate) AfterFind(tx *gorm.DB) error {
-	for _, ptr := range []*string{&s.Community, &s.AuthPassword, &s.PrivPassword} {
+	for _, ptr := range s.secrets() {
 		plain, err := DecryptField(*ptr)
 		if err != nil {
 			return err

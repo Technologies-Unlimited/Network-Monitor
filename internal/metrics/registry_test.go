@@ -83,6 +83,13 @@ func TestHasStatusSampleAndErrNoSample(t *testing.T) {
 	if err != nil || v != 0 {
 		t.Errorf("DeviceStatus(polled-down)=%v,%v want 0,nil", v, err)
 	}
+	// It was not pinged (only SNMP watches it): a latency or loss of 0 would be made up.
+	if _, err := q.PingLatency(neverID, "10.0.0.99"); err != ErrNoSample {
+		t.Errorf("PingLatency(never pinged) err=%v want ErrNoSample", err)
+	}
+	if _, err := q.PacketLoss(neverID, "10.0.0.99"); err != ErrNoSample {
+		t.Errorf("PacketLoss(never pinged) err=%v want ErrNoSample", err)
+	}
 }
 
 // TestPingCountsRealAvailability backs the uptime fix: uptime% is computed from
