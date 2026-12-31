@@ -94,7 +94,6 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 	reporter := &resultsReporter{
 		client:    cfg.Client,
 		db:        cfg.DB,
-		src:       getSampleSource(),
 		proxyName: cfg.ProxyName,
 		maxBuffer: maxBufferedResults,
 	}
@@ -110,6 +109,9 @@ func runResultsReporter(ctx context.Context, cfg ThothOSSessionConfig) {
 			log.Info().Msg("ThothOS results reporter stopped")
 			return
 		case <-ticker.C:
+			// Read each time: the boot path starts this session before main.go wires the
+			// source, and a source read once at the start stayed nil until a reconnect.
+			reporter.src = getSampleSource()
 			reporter.reportOnce(time.Now())
 		}
 	}
