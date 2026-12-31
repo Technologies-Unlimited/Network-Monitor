@@ -52,7 +52,7 @@ type Device struct {
 	LossLimit    float64 `gorm:"default:0"` // percent lost from which it is down
 	SNMPInterval int     `gorm:"default:0"` // seconds
 	SNMPTimeout  int     `gorm:"default:0"` // seconds to wait for one answer
-	SNMPRetries  int     `gorm:"default:0"`
+	SNMPTries    int     `gorm:"default:0"`
 
 	// Relationships
 	Alerts []Alert `gorm:"foreignKey:DeviceID"`

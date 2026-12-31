@@ -269,7 +269,7 @@ func TestNewMonitorGetsEverything(t *testing.T) {
 
 	sw, router := deviceAt(t, db, "10.0.0.1"), deviceAt(t, db, "10.0.0.2")
 	if !sw.ICMPEnabled || sw.ICMPInterval != 30 || sw.PingTimeout != 2 || sw.PingCount != 3 || sw.LossLimit != 12.5 ||
-		!sw.SNMPEnabled || sw.SNMPInterval != 120 || sw.SNMPTimeout != 4 || sw.SNMPRetries != 3 || sw.CompanyID != "c1" || sw.Hostname != "Switch" {
+		!sw.SNMPEnabled || sw.SNMPInterval != 120 || sw.SNMPTimeout != 4 || sw.SNMPTries != 4 || sw.CompanyID != "c1" || sw.Hostname != "Switch" {
 		t.Errorf("switch = %+v", sw)
 	}
 	if router.ICMPEnabled || !router.SNMPEnabled || router.SNMPInterval != 0 {

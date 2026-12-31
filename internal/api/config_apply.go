@@ -324,7 +324,7 @@ func sameTemplate(a, b *models.SNMPTemplate) bool {
 // followedColumns are the fields of a device that ThothOS decides.
 var followedColumns = []string{
 	"CompanyID", "Hostname", "IPAddress", "Status", "ICMPEnabled", "ICMPInterval", "PingTimeout", "PingCount", "LossLimit",
-	"SNMPEnabled", "SNMPTemplateID", "SNMPInterval", "SNMPTimeout", "SNMPRetries", "ThothOSID", "OwnSettings",
+	"SNMPEnabled", "SNMPTemplateID", "SNMPInterval", "SNMPTimeout", "SNMPTries", "ThothOSID", "OwnSettings",
 }
 
 // reconcileDevices makes the devices that came from ThothOS what it says now. A device
@@ -419,7 +419,7 @@ type ownSettings struct {
 	ICMPEnabled, SNMPEnabled   bool
 	ICMPInterval, SNMPInterval int
 	PingTimeout, PingCount     int
-	SNMPTimeout, SNMPRetries   int
+	SNMPTimeout, SNMPTries   int
 	LossLimit                  float64
 	SNMPTemplateID             *string
 }
@@ -428,7 +428,7 @@ func keepOwnSettings(d *models.Device) {
 	kept, err := json.Marshal(ownSettings{
 		Hostname: d.Hostname, IPAddress: d.IPAddress, ICMPEnabled: d.ICMPEnabled, SNMPEnabled: d.SNMPEnabled,
 		ICMPInterval: d.ICMPInterval, SNMPInterval: d.SNMPInterval, PingTimeout: d.PingTimeout, PingCount: d.PingCount,
-		SNMPTimeout: d.SNMPTimeout, SNMPRetries: d.SNMPRetries, LossLimit: d.LossLimit, SNMPTemplateID: d.SNMPTemplateID,
+		SNMPTimeout: d.SNMPTimeout, SNMPTries: d.SNMPTries, LossLimit: d.LossLimit, SNMPTemplateID: d.SNMPTemplateID,
 	})
 	if err == nil {
 		d.OwnSettings = string(kept)
@@ -452,7 +452,7 @@ func (o *ownSettings) ping(d *models.Device) {
 }
 
 func (o *ownSettings) snmp(d *models.Device) {
-	d.SNMPEnabled, d.SNMPTemplateID, d.SNMPInterval, d.SNMPTimeout, d.SNMPRetries = o.SNMPEnabled, o.SNMPTemplateID, o.SNMPInterval, o.SNMPTimeout, o.SNMPRetries
+	d.SNMPEnabled, d.SNMPTemplateID, d.SNMPInterval, d.SNMPTimeout, d.SNMPTries = o.SNMPEnabled, o.SNMPTemplateID, o.SNMPInterval, o.SNMPTimeout, o.SNMPTries
 }
 
 // followed is what ThothOS decides about a device, to tell whether anything changed.
@@ -460,7 +460,7 @@ type followed struct {
 	companyID, hostname, address, status, thothosID, template string
 	icmp, snmp                                                bool
 	icmpInterval, pingTimeout, pingCount                      int
-	snmpInterval, snmpTimeout, snmpRetries                    int
+	snmpInterval, snmpTimeout, snmpTries                    int
 	lossLimit                                                 float64
 }
 
@@ -469,7 +469,7 @@ func followedOf(d *models.Device) followed {
 		companyID: d.CompanyID, hostname: d.Hostname, address: d.IPAddress, status: d.Status, thothosID: d.ThothOSID,
 		icmp: d.ICMPEnabled, snmp: d.SNMPEnabled,
 		icmpInterval: d.ICMPInterval, pingTimeout: d.PingTimeout, pingCount: d.PingCount, lossLimit: d.LossLimit,
-		snmpInterval: d.SNMPInterval, snmpTimeout: d.SNMPTimeout, snmpRetries: d.SNMPRetries,
+		snmpInterval: d.SNMPInterval, snmpTimeout: d.SNMPTimeout, snmpTries: d.SNMPTries,
 	}
 	if d.SNMPTemplateID != nil {
 		f.template = *d.SNMPTemplateID
@@ -491,10 +491,7 @@ func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice,
 			row.ICMPInterval = 60
 		}
 		row.PingTimeout = seconds(up.Ping.TimeoutSeconds)
-		row.PingCount = 0
-		if up.Ping.Retries != nil {
-			row.PingCount = 1 + seconds(up.Ping.Retries) // the first try and each one after it
-		}
+		row.PingCount = tries(up.Ping.Retries)
 		row.LossLimit = 0
 		if up.Limits.PacketLossPct != nil {
 			row.LossLimit = *up.Limits.PacketLossPct
@@ -513,7 +510,7 @@ func followDevice(row *models.Device, companyID string, up thothos.ConfigDevice,
 		if up.SNMP.IntervalSeconds != nil {
 			row.SNMPInterval = max(seconds(up.SNMP.IntervalSeconds), minPollSeconds)
 		}
-		row.SNMPTimeout, row.SNMPRetries = seconds(up.SNMP.TimeoutSeconds), seconds(up.SNMP.Retries)
+		row.SNMPTimeout, row.SNMPTries = seconds(up.SNMP.TimeoutSeconds), tries(up.SNMP.Retries)
 	case own != nil:
 		own.snmp(row)
 	default:
@@ -528,6 +525,14 @@ func seconds(value *float64) int {
 		return 0
 	}
 	return int(math.Ceil(min(*value, math.MaxInt32)))
+}
+
+// tries is the first one and each retry, 0 when nothing is said about them.
+func tries(retries *float64) int {
+	if retries == nil {
+		return 0
+	}
+	return 1 + seconds(retries)
 }
 
 // usePolicies hands the device messages what ThothOS says about each address: how long it

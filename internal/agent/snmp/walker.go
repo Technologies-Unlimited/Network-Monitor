@@ -160,8 +160,8 @@ func (c *Collector) pollDevice(ctx context.Context, snmpDevice *SNMPDevice) {
 	if device.SNMPTimeout > 0 {
 		snmpClient.Timeout = time.Duration(device.SNMPTimeout) * time.Second
 	}
-	if device.SNMPRetries > 0 {
-		snmpClient.Retries = device.SNMPRetries
+	if device.SNMPTries > 0 {
+		snmpClient.Retries = device.SNMPTries - 1
 	}
 
 	// Configure SNMPv3 if needed
