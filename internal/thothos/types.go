@@ -277,9 +277,8 @@ type MonitoringReportResult struct {
 // Device events (NM -> ThothOS, one message per change)
 // ================================
 
-// DeviceEventsVersion is the message version this monitor speaks. ThothOS
-// describes the message in src/lib/entities/network-administration/deviceEventMessage.ts;
-// the types here mirror it.
+// DeviceEventsVersion is the message version this monitor speaks. The types below are
+// the message as ThothOS reads it.
 const DeviceEventsVersion = 1
 
 // DeviceEventDevice says which device a message is about.

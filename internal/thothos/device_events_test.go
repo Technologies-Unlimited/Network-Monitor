@@ -9,8 +9,8 @@ import (
 	"testing"
 )
 
-// TestReportDeviceEvents_WireShape pins the message as ThothOS reads it
-// (deviceEventMessage.ts): a field with nothing to say is left out, not sent empty.
+// TestReportDeviceEvents_WireShape pins the message as ThothOS reads
+// it: a field with nothing to say is left out, not sent empty.
 func TestReportDeviceEvents_WireShape(t *testing.T) {
 	var got captured
 	var gotPath string
