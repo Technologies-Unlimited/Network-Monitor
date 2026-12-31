@@ -52,7 +52,7 @@ func TestReportDeviceEvents_WireShape(t *testing.T) {
 func TestReportDeviceEvents_OlderThothOS(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
-		io.WriteString(w, `{"error":"Resolver for reportDeviceEvents not found"}`)
+		io.WriteString(w, `{"error":"Operation reportDeviceEvents not supported","requestId":"r1"}`)
 	}))
 	defer server.Close()
 	if _, err := NewClient(server.URL, "tk_testkey").ReportDeviceEvents("", nil); !errors.Is(err, ErrDeviceEventsUnknown) {

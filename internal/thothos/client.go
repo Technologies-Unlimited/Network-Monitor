@@ -456,7 +456,7 @@ func (c *Client) ReportDeviceEvents(proxyName string, events []DeviceEvent) (*De
 
 	resp, err := c.doGraphQLOnce("network-administration/results", query, map[string]interface{}{"input": input})
 	if err != nil {
-		if resp != nil && strings.Contains(resp.Error, "Resolver for reportDeviceEvents not found") {
+		if resp != nil && strings.HasPrefix(resp.Error, "Operation reportDeviceEvents not supported") {
 			return nil, ErrDeviceEventsUnknown
 		}
 		return nil, err

@@ -211,7 +211,7 @@ var (
 // standalone and keeps trying: after a power cut it is often up before the internet
 // is, and before this it then reported nothing until someone restarted it.
 func ConnectOnBoot(cfg ThothOSSessionConfig) {
-	err := connectSaved(cfg)
+	err := connectSaved(cfg, func() bool { return true })
 	if err == nil {
 		return
 	}
@@ -219,15 +219,16 @@ func ConnectOnBoot(cfg ThothOSSessionConfig) {
 	if middleware.GetGlobalAuthContext() == nil {
 		middleware.SetStandaloneMode(true)
 	}
+	// Not once connected through the login or the settings meanwhile, or disconnected for
+	// good: a disconnect deletes the saved credentials.
+	wanted := func() bool { return !ThothOSSessionActive() && installedThothOSOrigin(cfg.DB) != "" }
 	safego.Go("thothos-boot-retry", func() {
 		for pause := bootRetryMin; ; pause = min(pause*2, bootRetryMax) {
 			time.Sleep(pause)
-			// Connected through the login or the settings meanwhile, or disconnected for
-			// good: a disconnect deletes the saved credentials.
-			if ThothOSSessionActive() || installedThothOSOrigin(cfg.DB) == "" {
+			if !wanted() {
 				return
 			}
-			if err := connectSaved(cfg); err != nil {
+			if err := connectSaved(cfg, wanted); err != nil {
 				log.Warn().Err(err).Msg("Still no connection to ThothOS")
 				continue
 			}
@@ -236,11 +237,15 @@ func ConnectOnBoot(cfg ThothOSSessionConfig) {
 	})
 }
 
-// connectSaved validates the key and starts the session.
-func connectSaved(cfg ThothOSSessionConfig) error {
+// connectSaved validates the key and starts the session. The validation can wait a
+// minute for an answer, so it asks once more whether the session is still wanted.
+func connectSaved(cfg ThothOSSessionConfig, wanted func() bool) error {
 	auth, err := cfg.Client.ValidateAPIKey()
 	if err != nil {
 		return err
+	}
+	if !wanted() {
+		return nil
 	}
 	middleware.SetGlobalAuthContext(&middleware.AuthContext{
 		CompanyID:   auth.CompanyID,
