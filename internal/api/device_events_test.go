@@ -312,6 +312,12 @@ func TestDeviceEventPolicies(t *testing.T) {
 			{ID: "3", TargetIP: "2001:DB8::1", NetworkInventoryID: "inv-other", Enabled: &off},
 			{ID: "4", TargetIP: "2001:db8:0::1", NetworkInventoryID: "inv-1"},
 			{ID: "5", TargetIP: "192.0.2.9"},
+			// Another monitor's target is not this one's, and its own that is switched off
+			// comes after one for any monitor.
+			{ID: "6", TargetIP: "192.0.2.6", NetworkInventoryID: "inv-other", ProxyID: "p2"},
+			{ID: "7", TargetIP: "192.0.2.6", NetworkInventoryID: "inv-1"},
+			{ID: "8", TargetIP: "192.0.2.7", NetworkInventoryID: "inv-other", ProxyID: "p1", Enabled: &off},
+			{ID: "9", TargetIP: "192.0.2.7", NetworkInventoryID: "inv-1"},
 		},
 		[]thothos.ICMPMonitoringTemplate{
 			{ID: "t2", NetworkInventoryIDs: []string{"inv-1"}, ICMPLatencyThreshold: 999},
@@ -326,7 +332,7 @@ func TestDeviceEventPolicies(t *testing.T) {
 	if fallback != 90*time.Second {
 		t.Errorf("fallback wait = %v, want the shortest that is set", fallback)
 	}
-	for _, address := range []string{"192.0.2.1", "2001:db8::1"} {
+	for _, address := range []string{"192.0.2.1", "2001:db8::1", "192.0.2.6", "192.0.2.7"} {
 		p := policies[address]
 		if p.Wait != 5*time.Minute || p.LatencyLimitMs == nil || *p.LatencyLimitMs != 150 || *p.LossLimitPct != 10 {
 			t.Errorf("%s = %+v, want template t1 with poll-1", address, p)

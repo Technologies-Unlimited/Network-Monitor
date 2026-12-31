@@ -270,8 +270,9 @@ func wireEvent(row *models.DeviceEvent) thothos.DeviceEvent {
 
 // deviceEventPolicies reads, for each address ThothOS has a ping target for, the
 // limits and the trigger time its templates set. Of several targets for one address
-// the one that names this monitor counts, then one that is switched on, then one
-// linked to a device; of several templates that list one device, the lowest ID.
+// the one that names this monitor and is on counts. Next come its other ones and those
+// that name none, and last those of another monitor; among equals one that is on, then
+// one linked to a device. Of several templates that list one device, the lowest ID.
 // ThothOS chooses the same way. The second result is the trigger time for an address
 // without one: the shortest that any polling template sets, as with the interval.
 func deviceEventPolicies(proxyID string, monitors []thothos.ICMPMonitor, monitoring []thothos.ICMPMonitoringTemplate, polling []thothos.ICMPPollingTemplate) (policies map[string]deviceevents.Policy, fallbackWait time.Duration) {
@@ -297,10 +298,16 @@ func deviceEventPolicies(proxyID string, monitors []thothos.ICMPMonitor, monitor
 	}
 
 	rank := func(m thothos.ICMPMonitor) (r int) {
-		if proxyID == "" || m.ProxyID != proxyID {
+		off := m.Enabled != nil && !*m.Enabled
+		own := proxyID != "" && m.ProxyID == proxyID
+		switch {
+		case own && !off:
+		case own || m.ProxyID == "":
 			r += 4
+		default:
+			r += 8 // another monitor's
 		}
-		if m.Enabled != nil && !*m.Enabled {
+		if off {
 			r += 2
 		}
 		if m.NetworkInventoryID == "" {
