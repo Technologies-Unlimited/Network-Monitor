@@ -218,6 +218,15 @@
             animation: slideIn 0.3s ease;
         }
 
+        .saved-note {
+            margin: 12px 0 0;
+            color: var(--success);
+        }
+
+        .saved-note.failed {
+            color: #f44336;
+        }
+
         @keyframes slideIn {
             from {
                 opacity: 0;
@@ -691,6 +700,7 @@
                             Save
                         </button>
                     </div>
+                    <p id="device-alerts-note" class="saved-note" role="status"></p>
                 </div>
             </div>
 
@@ -1036,8 +1046,16 @@
             }
         }
 
+        // Said under the Save button, where the person looks, and it stays until the next save.
+        function noteDeviceAlerts(message, failed) {
+            const note = document.getElementById('device-alerts-note');
+            note.classList.toggle('failed', failed);
+            note.textContent = message;
+        }
+
         // Save when a device change is reported
         async function saveDeviceAlerts() {
+            noteDeviceAlerts('', false);
             const settings = {};
             for (const [name, id] of Object.entries(deviceAlertFields)) {
                 settings[name] = Number(document.getElementById(id).value);
@@ -1050,12 +1068,12 @@
                 });
                 const data = await response.json();
                 if (data.success) {
-                    showSuccess(data.message);
+                    noteDeviceAlerts(data.message, false);
                 } else {
-                    showError(data.error || 'Failed to save the device alert settings');
+                    noteDeviceAlerts(data.error || 'Failed to save the device alert settings', true);
                 }
             } catch (error) {
-                showError('Failed to save the device alert settings: ' + error.message);
+                noteDeviceAlerts('Failed to save the device alert settings: ' + error.message, true);
             }
         }
 
